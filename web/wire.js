@@ -1,8 +1,8 @@
 // The client half of the Brownout binary protocol (see src/wire.hirsel).
 // No DOM: the browser client and tools/verify.mjs both import this file.
 
-export const HELLO = 1, INPUT = 2, SPAWN = 3, AUTO = 4, SELECT = 5, PING = 6, DESPAWN = 7;
-export const WELCOME = 0x10, SNAPSHOT = 0x11, OWN = 0x12;
+export const HELLO = 1, INPUT = 2, SPAWN = 3, AUTO = 4, SELECT = 5, PING = 6, DESPAWN = 7, TOKEN = 8;
+export const WELCOME = 0x10, SNAPSHOT = 0x11, OWN = 0x12, DESIGN = 0x13, READY = 0x14;
 export const NOBODY = 0xffff;
 export const SUBPROTOCOL = 'hirsel.4';
 
@@ -21,6 +21,21 @@ export const auto = (on) => new Uint8Array([AUTO, on ? 1 : 0]);
 export const select = (slot) => new Uint8Array([SELECT, slot & 0xff, (slot >> 8) & 0xff]);
 export const ping = () => new Uint8Array([PING]);
 export const despawn = () => new Uint8Array([DESPAWN]);
+
+// A player token is 8..64 ASCII letters, digits, dashes and underscores. Any
+// other character is dropped and the rest cut to 64; null if under 8 remain.
+export function cleanToken(str) {
+  const t = String(str ?? '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
+  return t.length >= 8 ? t : null;
+}
+export function token(str) {
+  const t = cleanToken(str);
+  if (t === null) throw new RangeError('token: needs 8 to 64 characters of A-Z a-z 0-9 - _');
+  const out = new Uint8Array(2 + t.length);
+  out[0] = TOKEN; out[1] = t.length;
+  for (let i = 0; i < t.length; i++) out[2 + i] = t.charCodeAt(i);
+  return out;
+}
 
 class Reader {
   constructor(buf) {
@@ -42,6 +57,14 @@ class Reader {
 
 export function kind(buf) { return new Uint8Array(buf.buffer ?? buf, buf.byteOffset ?? 0, 1)[0]; }
 
+// One design, as it sits in a Welcome and after the [DESIGN, id] prefix.
+function readDesign(r, id) {
+  const d = { id, name: r.text(), dir: r.text(), chip: r.u8(), hue: r.u8(), cost: r.u8(), mass: r.u16() / 10, steps: r.u16(), parts: [] };
+  const np = r.u8();
+  for (let k = 0; k < np; k++) d.parts.push({ kind: r.u8(), gx: r.u8(), gy: r.u8(), gz: r.u8(), face: r.u8() });
+  return d;
+}
+
 export function welcome(buf) {
   const r = new Reader(buf);
   r.u8();
@@ -50,14 +73,28 @@ export function welcome(buf) {
   for (let i = 0; i < nh; i++) w.hazards.push({ kind: r.u8(), x: r.i16() / 100, y: r.i16() / 100, r: r.u16() / 100 });
   w.premades = r.u8();
   const nd = r.u8();
-  for (let i = 0; i < nd; i++) {
-    const d = { id: i, name: r.text(), dir: r.text(), chip: r.u8(), hue: r.u8(), cost: r.u8(), mass: r.u16() / 10, steps: r.u16(), parts: [] };
-    const np = r.u8();
-    for (let k = 0; k < np; k++) d.parts.push({ kind: r.u8(), gx: r.u8(), gy: r.u8(), gz: r.u8(), face: r.u8() });
-    w.designs.push(d);
-  }
+  for (let i = 0; i < nd; i++) w.designs.push(readDesign(r, i));
   if (!r.done) throw new Error('welcome: trailing bytes');
   return w;
+}
+
+// A custom design deployed or updated after the Welcome: it replaces
+// designs[id], or appends when id is designs.length.
+export function design(buf) {
+  const r = new Reader(buf);
+  r.u8();
+  const d = readDesign(r, r.u8());
+  if (!r.done) throw new Error('design: trailing bytes');
+  return d;
+}
+
+// This player's MCP deploy succeeded: design `id` is theirs to spawn.
+export function ready(buf) {
+  const r = new Reader(buf);
+  r.u8();
+  const o = { id: r.u8(), name: r.text() };
+  if (!r.done) throw new Error('ready: trailing bytes');
+  return o;
 }
 
 export function snapshot(buf) {

@@ -43,9 +43,11 @@
       <button data-tab="ecu" class="on">ECU</button>
       <button data-tab="src">brain.hirsel</button>
       <button data-tab="bp">blueprint.json</button>
-      <span class="grow"></span>
-      <button id="btn-copy">Copy Hirsel</button>
     </nav>
+    <div class="ins-actions">
+      <button id="btn-copy" title="Copy the open tab: the Hirsel brain, or the blueprint">Copy Hirsel</button>
+      <button id="btn-fork" title="Copy a prompt with this bot's blueprint and brain, for your agent to iterate on over the brownout MCP server">Fork Bot (Copy MCP Prompt)</button>
+    </div>
     <section id="tab-ecu" class="tab on">
       <div class="meter">
         <div class="meter-top"><span>Step budget</span><b id="ins-steps">–</b></div>
@@ -86,12 +88,43 @@
 <div id="mcp" class="modal" hidden>
   <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="mcp-title">
     <button class="x" id="mcp-close" aria-label="Close">×</button>
-    <h2 id="mcp-title">Build a custom bot</h2>
-    <p class="lede">A Brownout bot is a blueprint and one pure Hirsel function. Hand both files to your coding agent, or write them yourself.</p>
+    <h2 id="mcp-title">Build a custom bot <span class="live">MCP live</span></h2>
+    <p class="lede">A Brownout bot is a blueprint and one pure Hirsel function. Connect your coding agent to this arena's MCP server and it can design one, check it, drill it and deploy it for you to drive.</p>
+    <div id="mcp-status" role="status">
+      <i class="led"></i>
+      <span id="mcp-status-text"></span>
+      <button id="mcp-spawn" hidden>Spawn [R]</button>
+    </div>
     <div class="cols">
       <div>
-        <h3>1. Describe the chassis</h3>
-        <p>Start from a premade in <code>bots/</code>. <code>blueprint.json</code> places one Core and up to 23 parts on a 7 × 5 × 2 grid of half-metre cells.</p>
+        <h3>1. Connect your agent</h3>
+        <div class="snip">
+          <div class="snip-top"><span>MCP endpoint</span><button data-copy="mcp-url">Copy URL</button></div>
+          <pre id="mcp-url" class="code wrap"></pre>
+        </div>
+        <div class="snip">
+          <div class="snip-top"><span>Claude Code CLI</span><button data-copy="mcp-cli">Copy command</button></div>
+          <pre id="mcp-cli" class="code wrap sh"></pre>
+        </div>
+        <div class="snip">
+          <div class="snip-top"><span>Codex / Cursor / MCP JSON config</span><button data-copy="mcp-json">Copy JSON</button></div>
+          <pre id="mcp-json" class="code wrap"></pre>
+        </div>
+        <div class="snip">
+          <div class="snip-top"><span>Or send the token as a header to <code>/mcp</code></span><button data-copy="mcp-bearer">Copy header</button></div>
+          <pre id="mcp-bearer" class="code wrap"></pre>
+        </div>
+        <p class="note">The token is kept in this browser and ties your agent's deploys to this tab. Anyone who holds it can deploy as you. <button id="mcp-regen" class="quiet">Regenerate token</button></p>
+
+        <h3>2. Give it the brief</h3>
+        <div class="snip">
+          <div class="snip-top"><span>Starter prompt</span><button data-copy="mcp-prompt">Copy prompt</button></div>
+          <pre id="mcp-prompt" class="code wrap prose"></pre>
+        </div>
+        <p class="note">To start from a bot in the arena, click it and use <b>Fork Bot</b> in the inspector.</p>
+
+        <h3>The build rules</h3>
+        <p><code>blueprint.json</code> places one Core and up to 23 parts on a 7 × 5 × 2 grid of half-metre cells. <code>brain.hirsel</code> supplies <code>boot()</code> and <code>tick(pilot, sense, memory)</code>, which the arena calls at 30 Hz inside <code>bound bytes { bound steps { isolate(..) } }</code>.</p>
         <table class="budget">
           <thead><tr><th>Part</th><th>pts</th><th>Part</th><th>pts</th></tr></thead>
           <tbody>
@@ -110,14 +143,6 @@
           <li>The step budget halves on the High-Voltage Pad, again under an EMP pulse and again under a Tesla zap.</li>
           <li>A tick that runs out of steps or bytes, or fails, is an ECU fault. The actuators stall for 1.5 s and the bot keeps its previous memory.</li>
         </ul>
-        <h3>2. Write the brain</h3>
-        <p><code>brain.hirsel</code> supplies <code>boot()</code> and <code>tick(pilot, sense, memory)</code>. The arena calls <code>tick</code> at 30 Hz inside <code>bound bytes { bound steps { isolate(..) } }</code>. Ask your agent for a brain that fits the chip you paid for. Click any bot in the arena to read its source.</p>
-        <h3>3. Check it and drill it</h3>
-        <pre class="code sh">brownout check bots/mine/blueprint.json bots/mine/brain.hirsel
-brownout drill melee
-brownout drill          # drive_straight self_right shove_dummy
-                        # spinner_hit containment melee</pre>
-        <p><code>check</code> validates the blueprint and the brain source. <code>drill</code> runs the deterministic drills. The server links its roster at build time, so add the bot to the roster and rebuild to field it. An MCP server that gives an agent these same checks as tools (<code>mcp@1</code>) is planned and is not in this build.</p>
       </div>
       <div>
         <h3>Bot ABI <span class="path">/abi.hirsel</span></h3>
