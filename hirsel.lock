@@ -1,0 +1,57 @@
+# hirsel.lock: written by hirsel; do not edit.
+version = 1
+
+[[package]]
+id = "bar@1"
+source = "member:bots/bar"
+edges = ["botapi@1"]
+
+[[package]]
+id = "botapi@1"
+source = "member:botapi"
+edges = []
+
+[[package]]
+id = "brownout@1"
+source = "member:."
+edges = ["bar@1", "botapi@1", "drum@1", "flipper@1", "gremlin_div@1", "gremlin_loop@1", "gremlin_oom@1", "plow@1", "std@1", "wedge@1"]
+
+[[package]]
+id = "drum@1"
+source = "member:bots/drum"
+edges = ["botapi@1"]
+
+[[package]]
+id = "flipper@1"
+source = "member:bots/flipper"
+edges = ["botapi@1"]
+
+[[package]]
+id = "gremlin_div@1"
+source = "member:bots/gremlin_div"
+edges = ["botapi@1"]
+
+[[package]]
+id = "gremlin_loop@1"
+source = "member:bots/gremlin_loop"
+edges = ["botapi@1"]
+
+[[package]]
+id = "gremlin_oom@1"
+source = "member:bots/gremlin_oom"
+edges = ["botapi@1"]
+
+[[package]]
+id = "plow@1"
+source = "member:bots/plow"
+edges = ["botapi@1"]
+
+[[package]]
+id = "std@1"
+source = "toolchain"
+edges = []
+
+[[package]]
+id = "wedge@1"
+source = "member:bots/wedge"
+edges = ["botapi@1"]

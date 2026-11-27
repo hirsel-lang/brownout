@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0b0c0e">
+<title>Brownout: robot combat in one Hirsel box</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<canvas id="stage" tabindex="0" aria-label="Brownout arena"></canvas>
+<div id="badges" aria-hidden="true"></div>
+
+<header id="proof">
+  <b class="brand">BROWNOUT</b>
+  <span class="stat"><i>bots</i><b id="p-bots">–</b></span>
+  <span class="stat"><i>parts</i><b id="p-parts">–</b></span>
+  <span class="stat"><i>Hz</i><b id="p-hz">–</b></span>
+  <span class="stat wide"><i>P50 / P99 / MAX µs</i><b id="p-lat">–</b></span>
+  <span class="stat hot"><i>ECU faults</i><b id="p-faults">–</b></span>
+  <span class="claim">0 containers · 0 Wasm · 1 Hirsel box</span>
+  <span class="grow"></span>
+  <button id="btn-cam" title="Tab: switch between follow cam and orbital god-view">Follow cam</button>
+  <button id="btn-clip" title="C: replay the last 8 seconds">Clip 8s</button>
+  <button id="btn-mcp">Custom Bot (MCP)</button>
+  <button id="btn-mute" title="M: mute or unmute">Sound off</button>
+</header>
+
+<div id="toast" role="status"></div>
+<div id="link" role="status">connecting…</div>
+
+<aside id="drawer" class="shut" aria-label="ECU and code inspector">
+  <button id="drawer-toggle" title="I: open or close the inspector">ECU</button>
+  <div class="drawer-body">
+    <div class="ins-head">
+      <span id="ins-swatch"></span>
+      <div>
+        <h2 id="ins-title">No bot selected</h2>
+        <p id="ins-sub">Click a bot in the arena.</p>
+      </div>
+    </div>
+    <nav class="tabs">
+      <button data-tab="ecu" class="on">ECU</button>
+      <button data-tab="src">brain.hirsel</button>
+      <button data-tab="bp">blueprint.json</button>
+      <span class="grow"></span>
+      <button id="btn-copy">Copy Hirsel</button>
+    </nav>
+    <section id="tab-ecu" class="tab on">
+      <div class="meter">
+        <div class="meter-top"><span>Step budget</span><b id="ins-steps">–</b></div>
+        <div class="bar"><div id="ins-steps-bar"></div></div>
+        <div id="ins-flags" class="flags"></div>
+      </div>
+      <dl class="grid">
+        <dt>Chip</dt><dd id="ins-chip">–</dd>
+        <dt>Speed</dt><dd id="ins-speed">–</dd>
+        <dt>Score</dt><dd id="ins-score">–</dd>
+        <dt>Kills</dt><dd id="ins-kills">–</dd>
+        <dt>Faults</dt><dd id="ins-faults">–</dd>
+        <dt>Stall</dt><dd id="ins-stall">–</dd>
+      </dl>
+      <div id="ins-fault" class="fault ok">No ECU fault recorded.</div>
+      <h3>Parts</h3>
+      <div id="ins-parts"></div>
+    </section>
+    <section id="tab-src" class="tab"><pre id="ins-src" class="code"></pre></section>
+    <section id="tab-bp" class="tab"><pre id="ins-bp" class="code"></pre></section>
+  </div>
+</aside>
+
+<footer id="dropin">
+  <div id="pilotbar"></div>
+  <div id="cards"></div>
+</footer>
+
+<div id="replaybar" hidden>
+  <b class="rec-tag">REPLAY</b>
+  <button id="rp-pause">Pause</button>
+  <button id="rp-speed" title="Playback speed">0.5×</button>
+  <div id="rp-track"><div id="rp-fill"></div></div>
+  <button id="rp-rec">Record WebM</button>
+  <button id="rp-exit">Exit Replay</button>
+</div>
+
+<div id="mcp" class="modal" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="mcp-title">
+    <button class="x" id="mcp-close" aria-label="Close">×</button>
+    <h2 id="mcp-title">Build a custom bot</h2>
+    <p class="lede">A Brownout bot is a blueprint and one pure Hirsel function. Hand both files to your coding agent, or write them yourself.</p>
+    <div class="cols">
+      <div>
+        <h3>1. Describe the chassis</h3>
+        <p>Start from a premade in <code>bots/</code>. <code>blueprint.json</code> places one Core and up to 23 parts on a 7 × 5 × 2 grid of half-metre cells.</p>
+        <table class="budget">
+          <thead><tr><th>Part</th><th>pts</th><th>Part</th><th>pts</th></tr></thead>
+          <tbody>
+            <tr><td>Core</td><td>0</td><td>Radar</td><td>6</td></tr>
+            <tr><td>LightFrame</td><td>2</td><td>Ram</td><td>14</td></tr>
+            <tr><td>Wedge</td><td>3</td><td>Flipper</td><td>18</td></tr>
+            <tr><td>HeavySteel</td><td>4</td><td>EmpPulse</td><td>20</td></tr>
+            <tr><td>GripWheel</td><td>4</td><td>VerticalDrum</td><td>24</td></tr>
+            <tr><td></td><td></td><td>HorizontalBar</td><td>26</td></tr>
+          </tbody>
+        </table>
+        <ul class="rules">
+          <li><b>100 points</b> buy the parts and the ECU chip together.</li>
+          <li>Chip tier 0 is free: 500 steps and 4,096 bytes per tick. Tier 1 costs 8: 2,000 steps, 16,384 bytes. Tier 2 costs 18: 8,000 steps, 65,536 bytes.</li>
+          <li>At most 14 structural cells, 6 wheels, 8 devices and 6 collision proxies. Three ground contacts must enclose the centre of mass.</li>
+          <li>The step budget halves on the High-Voltage Pad, again under an EMP pulse and again under a Tesla zap.</li>
+          <li>A tick that runs out of steps or bytes, or fails, is an ECU fault. The actuators stall for 1.5 s and the bot keeps its previous memory.</li>
+        </ul>
+        <h3>2. Write the brain</h3>
+        <p><code>brain.hirsel</code> supplies <code>boot()</code> and <code>tick(pilot, sense, memory)</code>. The arena calls <code>tick</code> at 30 Hz inside <code>bound bytes { bound steps { isolate(..) } }</code>. Ask your agent for a brain that fits the chip you paid for. Click any bot in the arena to read its source.</p>
+        <h3>3. Check it and drill it</h3>
+        <pre class="code sh">brownout check bots/mine/blueprint.json bots/mine/brain.hirsel
+brownout drill melee
+brownout drill          # drive_straight self_right shove_dummy
+                        # spinner_hit containment melee</pre>
+        <p><code>check</code> validates the blueprint and the brain source. <code>drill</code> runs the deterministic drills. The server links its roster at build time, so add the bot to the roster and rebuild to field it. An MCP server that gives an agent these same checks as tools (<code>mcp@1</code>) is planned and is not in this build.</p>
+      </div>
+      <div>
+        <h3>Bot ABI <span class="path">/abi.hirsel</span></h3>
+        <pre id="mcp-abi" class="code tall">loading…</pre>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>

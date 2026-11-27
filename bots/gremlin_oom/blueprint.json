@@ -1,0 +1,17 @@
+{
+  "name": "gremlin_oom",
+  "brain": "gremlin_oom",
+  "chip": 0,
+  "hue": 43,
+  "parts": [
+    {"part": "Core", "at": [3, 2, 0]},
+    {"part": "LightFrame", "at": [4, 2, 0]},
+    {"part": "LightFrame", "at": [2, 2, 0]},
+    {"part": "LightFrame", "at": [3, 1, 0]},
+    {"part": "LightFrame", "at": [3, 3, 0]},
+    {"part": "GripWheel", "at": [4, 1, 0]},
+    {"part": "GripWheel", "at": [4, 3, 0]},
+    {"part": "GripWheel", "at": [2, 1, 0]},
+    {"part": "GripWheel", "at": [2, 3, 0]}
+  ]
+}

@@ -1,0 +1,39 @@
+// BAR: a horizontal bar (slot 0) that swats bots sideways and kicks itself the
+// other way. No radar, so it only sees the nearest bot inside 15 m. It walks in
+// while the bar is fast and backs away to spin up after every hit.
+
+pub type Memory { retreat: u64 }
+
+pub fn boot() -> Memory { Memory(retreat: 0) }
+
+pub fn tick(pilot: botapi.abi.Pilot, s: botapi.abi.Sense, m: Memory) -> (botapi.abi.Cmd, Memory) {
+    let mut cmd = botapi.abi.idle()
+    let mut next = m
+    let mut drive: f64 = 0.0
+    let mut turn: f64 = 0.0
+    cmd.spin[0] = if pilot.linked && pilot.b { 0.0 } else { 1.0 }
+    let fast = float.gt(s.ready[0], 0.6)
+    if pilot.linked {
+        drive = pilot.throttle
+        turn = pilot.steer
+    } else if float.lt(s.rim_range, 7.0) && float.lt(float.abs(s.rim_bearing), 1.7) {
+        drive = 0.35
+        turn = if float.gt(s.rim_bearing, 0.0) { -1.0 } else { 1.0 }
+    } else if s.radar_n > 0 {
+        let t = s.radar[0]
+        turn = botapi.abi.clamp(t.bearing * 1.6, -0.8, 0.8)
+        if !fast && float.lt(t.range, 5.0) { next.retreat = 20 }
+        if next.retreat > 0 {
+            next.retreat = next.retreat - 1
+            drive = -0.8
+        } else {
+            drive = if float.lt(float.abs(t.bearing), 0.9) { 0.75 } else { 0.2 }
+        }
+    } else {
+        turn = botapi.abi.clamp(s.pad_bearing * 1.2, -0.8, 0.8)
+        drive = if float.gt(s.pad_range, 8.0) { 0.6 } else { 0.2 }
+    }
+    cmd.left = botapi.abi.clamp(drive + turn, -1.0, 1.0)
+    cmd.right = botapi.abi.clamp(drive - turn, -1.0, 1.0)
+    (cmd, next)
+}

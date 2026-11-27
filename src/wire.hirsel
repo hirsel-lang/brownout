@@ -1,0 +1,247 @@
+// The binary protocol between the arena and its clients. Little-endian.
+// `web/wire.js` is the other half; the two are kept in step by hand and
+// checked end to end by `tools/verify.mjs`.
+//
+// Client to server, first byte is the kind:
+//   1 Hello   ['B', 'R', version]
+//   2 Input   [throttle i8, steer i8, buttons u8]      bit 0 action 1, bit 1 action 2
+//   3 Spawn   [design u8]                              one of the premades
+//   4 Auto    [on u8]
+//   5 Select  [slot u16]                               whose ECU telemetry to stream
+//   6 Ping
+//   7 Despawn
+//
+// Server to client:
+//   0x10 Welcome   once, the arena and every design
+//   0x11 Snapshot  20 Hz, shared by all clients
+//   0x12 Own       20 Hz, this client's bot and the selected bot's telemetry
+
+pub const VERSION: u8 = 1
+pub const HELLO: u8 = 1
+pub const INPUT: u8 = 2
+pub const SPAWN: u8 = 3
+pub const AUTO: u8 = 4
+pub const SELECT: u8 = 5
+pub const PING: u8 = 6
+pub const DESPAWN: u8 = 7
+pub const WELCOME: u8 = 0x10
+pub const SNAPSHOT: u8 = 0x11
+pub const OWN: u8 = 0x12
+
+/// Server proof numbers shown in the client's telemetry bar.
+pub type Metrics { hz10: u16, p50: u32, p99: u32, max: u32 }
+
+fn u8of(x: u64) -> u8 { if x > 255 { 255 } else { int.truncate(x) } }
+fn u16of(x: u64) -> u16 { if x > 65535 { 65535 } else { int.truncate(x) } }
+fn u32of(x: u64) -> u32 { if x > 4294967295 { 4294967295 } else { int.truncate(x) } }
+fn wide(x: u32) -> u64 { int.widen(x) }
+
+fn frac(x: f64) -> u8 {
+    let r: Result[u8, FloatError] = float.to_int(vec.clamp(x, 0.0, 1.0) * 255.0)
+    match r { Ok(n) => n, Error(_) => 0 }
+}
+
+/// A signed 16-bit word, two's complement.
+fn word(mut b: Bytes, x: i16) {
+    let u: u16 = int.truncate(x)
+    list.put_word_le(mut b, u)
+}
+
+fn cm(mut b: Bytes, x: f64) { word(mut b, arena.q16(x, 100.0)) }
+
+fn ucm(mut b: Bytes, x: f64) {
+    let r: Result[u16, FloatError] = float.to_int(vec.clamp(x * 100.0, 0.0, 65535.0))
+    let n: u16 = match r { Ok(n) => n, Error(_) => 0 }
+    list.put_word_le(mut b, n)
+}
+
+fn text(mut b: Bytes, s: String) {
+    let raw = string.as_bytes(s)
+    let n: u64 = if list.len(raw) > 255 { 255 } else { list.len(raw) }
+    list.push(mut b, u8of(n))
+    for i in 0 .. n { list.push(mut b, raw[i]) }
+}
+
+pub fn welcome(w: arena.World, client: u32) -> Bytes {
+    let mut b: Bytes = list.with_capacity(1024)
+    list.push(mut b, WELCOME)
+    list.put_word_le(mut b, client)
+    ucm(mut b, arena.ARENA_R)
+    ucm(mut b, arena.PAD_R)
+    ucm(mut b, arena.PAD_H)
+    ucm(mut b, arena.RAMP_END)
+    ucm(mut b, arena.RAMP_HALF)
+    ucm(mut b, arena.MOAT_SHRINK)
+    list.push(mut b, 4u8)
+    for k in 0u64 .. 4 {
+        list.push(mut b, w.hazards[k].kind)
+        cm(mut b, w.hazards[k].x)
+        cm(mut b, w.hazards[k].y)
+        ucm(mut b, w.hazards[k].r)
+    }
+    list.push(mut b, u8of(roster.PREMADES))
+    list.push(mut b, u8of(list.len(w.designs)))
+    for i in 0 .. list.len(w.designs) {
+        let d = view w.designs[i]
+        let report = parts.check(d)
+        text(mut b, d.name)
+        text(mut b, roster.dir_name(i))
+        list.push(mut b, d.chip)
+        list.push(mut b, d.hue)
+        list.push(mut b, u8of(report.cost))
+        ucm(mut b, report.mass * 0.1)
+        list.put_word_le(mut b, u16of(parts.chip_steps(d.chip)))
+        list.push(mut b, u8of(list.len(d.parts)))
+        for k in 0 .. list.len(d.parts) {
+            let p = d.parts[k]
+            list.push(mut b, p.kind)
+            list.push(mut b, p.gx)
+            list.push(mut b, p.gy)
+            list.push(mut b, p.gz)
+            list.push(mut b, p.face)
+        }
+    }
+    b
+}
+
+fn integrity(w: arena.World, bot: arena.Bot) -> f64 {
+    let d: u64 = int.widen(bot.design)
+    let mut have: f64 = 0.0
+    let mut full: f64 = 0.0
+    for k in 0 .. list.len(w.designs[d].parts) {
+        let top = parts.hp(w.designs[d].parts[k].kind)
+        full = full + top
+        if parts.alive(bot.mask, k) { have = have + vec.max(bot.hp[k], 0.0) }
+    }
+    have / vec.max(full, 1.0)
+}
+
+/// The shared 20 Hz picture of the arena. Drains nothing: the caller clears
+/// `w.events` once every client has been sent the snapshot.
+pub fn snapshot(w: arena.World, m: Metrics) -> Bytes {
+    let live = arena.live_count(w)
+    let mut b: Bytes = list.with_capacity(64 + live * 30 + arena.MAX_DEBRIS * 9 + list.len(w.events) * 16)
+    list.push(mut b, SNAPSHOT)
+    list.put_word_le(mut b, u32of(w.tick))
+    ucm(mut b, w.moat_r)
+    for k in 0u64 .. 4 { list.push(mut b, arena.hazard_phase(w, k)) }
+    list.put_word_le(mut b, u16of(live))
+    list.put_word_le(mut b, u16of(arena.part_count(w)))
+    list.put_word_le(mut b, m.hz10)
+    list.put_word_le(mut b, m.p50)
+    list.put_word_le(mut b, m.p99)
+    list.put_word_le(mut b, m.max)
+    list.put_word_le(mut b, u32of(w.faults))
+    list.put_word_le(mut b, u32of(w.kills))
+    list.put_word_le(mut b, w.hottest)
+    list.put_word_le(mut b, u16of(live))
+    for i in 0 .. arena.MAX_BOTS {
+        let bot = view w.bots[i]
+        if !bot.live { continue }
+        list.push(mut b, u8of(i))
+        list.push(mut b, u8of(int.widen(bot.design)))
+        list.put_word_le(mut b, u16of(wide(bot.serial) % 65536))
+        let mut flags: u8 = 0
+        if bot.client != 0 { flags = flags | 1 }
+        if bot.auto { flags = flags | 2 }
+        if bot.stall > 0 { flags = flags | 4 }
+        if bot.on_pad || bot.emp > 0 || bot.zap > 0 { flags = flags | 8 }
+        if bot.on_pad { flags = flags | 16 }
+        if bot.emp > 0 { flags = flags | 32 }
+        if bot.zap > 0 { flags = flags | 64 }
+        if bot.turtle > 60 { flags = flags | 128 }
+        list.push(mut b, flags)
+        // The design-frame origin: the middle of the chassis floor.
+        let origin = vec.sub(bot.p, vec.out(bot.m, bot.com))
+        cm(mut b, origin.x)
+        cm(mut b, origin.y)
+        cm(mut b, origin.z)
+        word(mut b, arena.q16(bot.q.w, 30000.0))
+        word(mut b, arena.q16(bot.q.x, 30000.0))
+        word(mut b, arena.q16(bot.q.y, 30000.0))
+        word(mut b, arena.q16(bot.q.z, 30000.0))
+        list.put_word_le(mut b, bot.mask)
+        let mut spin: u8 = 0
+        let mut act: u8 = 0
+        for k in 0 .. bot.ndev {
+            let dev = bot.devs[k]
+            if dev.kind == parts.DRUM { spin = frac(dev.omega / 260.0) }
+            if dev.kind == parts.BAR { spin = frac(dev.omega / 180.0) }
+            if dev.kind == parts.FLIPPER || dev.kind == parts.RAM { act = u8of(wide(dev.stroke)) }
+            if dev.kind == parts.EMP {
+                let cool: f64 = float.from_int(dev.cool)
+                act = frac(1.0 - cool / 600.0)
+            }
+        }
+        list.push(mut b, spin)
+        list.push(mut b, act)
+        list.push(mut b, frac(integrity(w, bot)))
+        list.push(mut b, if bot.stall > 0 { bot.fault } else { 0 })
+        list.put_word_le(mut b, u16of(wide(bot.score)))
+        list.push(mut b, u8of(wide(bot.kills)))
+    }
+    let mut ndebris: u16 = 0
+    for k in 0 .. arena.MAX_DEBRIS { if w.debris[k].live { ndebris += 1 } }
+    list.put_word_le(mut b, ndebris)
+    for k in 0 .. arena.MAX_DEBRIS {
+        let d = w.debris[k]
+        if !d.live { continue }
+        list.push(mut b, d.kind)
+        list.push(mut b, d.hue)
+        cm(mut b, d.p.x)
+        cm(mut b, d.p.y)
+        cm(mut b, d.p.z)
+        list.push(mut b, frac(vec.wrap(d.turn) / vec.TAU + 0.5))
+    }
+    list.put_word_le(mut b, u16of(list.len(w.events)))
+    for k in 0 .. list.len(w.events) {
+        let e = w.events[k]
+        list.push(mut b, e.kind)
+        list.push(mut b, e.v)
+        list.put_word_le(mut b, e.a)
+        list.put_word_le(mut b, e.b)
+        word(mut b, e.x)
+        word(mut b, e.y)
+        word(mut b, e.z)
+        list.put_word_le(mut b, e.extra)
+    }
+    b
+}
+
+/// One client's own view: which bot it drives, and the ECU of the bot it
+/// has selected.
+pub fn own(w: arena.World, client: u32, selected: u16) -> Bytes {
+    let mut b: Bytes = list.with_capacity(96)
+    list.push(mut b, OWN)
+    let mine: u16 = match arena.bot_of(w, client) { Some(slot) => u16of(slot), None => arena.NOBODY }
+    list.put_word_le(mut b, mine)
+    let auto: u8 = if mine != arena.NOBODY && w.bots[int.widen(mine)].auto { 1 } else { 0 }
+    list.push(mut b, auto)
+    list.put_word_le(mut b, selected)
+    let s: u64 = int.widen(selected)
+    if s >= arena.MAX_BOTS || !w.bots[s].live {
+        list.push(mut b, 0u8)
+        return b
+    }
+    let bot = view w.bots[s]
+    let d: u64 = int.widen(bot.design)
+    list.push(mut b, 1u8)
+    list.push(mut b, u8of(d))
+    list.push(mut b, bot.chip)
+    list.put_word_le(mut b, u16of(bot.steps))
+    list.push(mut b, bot.fault)
+    list.put_word_le(mut b, u32of(bot.fault_site % 4294967296))
+    list.put_word_le(mut b, bot.faults)
+    list.put_word_le(mut b, u16of(if bot.faults == 0 { 65535 } else { w.tick - bot.fault_tick }))
+    list.put_word_le(mut b, bot.score)
+    list.put_word_le(mut b, u16of(wide(bot.kills)))
+    list.push(mut b, u8of(wide(bot.stall)))
+    cm(mut b, vec.dot(bot.v, bot.m.x))
+    let n = list.len(w.designs[d].parts)
+    list.push(mut b, u8of(n))
+    for k in 0 .. n {
+        let health: u8 = if parts.alive(bot.mask, k) { frac(bot.hp[k] / parts.hp(w.designs[d].parts[k].kind)) } else { 0 }
+        list.push(mut b, health)
+    }
+    b
+}

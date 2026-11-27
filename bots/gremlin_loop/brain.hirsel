@@ -1,0 +1,11 @@
+// Hostile sample: never returns. `bound steps` ends the tick with OutOfTime.
+
+pub type Memory { n: u64 }
+
+pub fn boot() -> Memory { Memory(n: 0) }
+
+pub fn tick(pilot: botapi.abi.Pilot, s: botapi.abi.Sense, m: Memory) -> (botapi.abi.Cmd, Memory) {
+    let mut k: u64 = m.n
+    while true { k = int.wrapping_add(k, 1) }
+    (botapi.abi.idle(), Memory(n: k))
+}

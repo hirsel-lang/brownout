@@ -1,0 +1,60 @@
+// Brownout bot ABI v1. A bot is one pure function:
+//
+//     pub fn tick(pilot: Pilot, sense: Sense, memory: Memory) -> (Cmd, Memory)
+//
+// The arena calls it at 30 Hz inside `bound bytes { bound steps { isolate(..) } }`.
+// The step budget is the ECU chip's, halved on the High-Voltage Pad and halved
+// again under an EMP pulse. A tick that runs out of steps, asks for too many
+// bytes or fails (division, bounds, overflow, unwrap) is an ECU fault: the bot's
+// actuators stall for 1.5 s and it keeps the memory it had before the tick.
+//
+// Body frame: x forward, y left, z up. Bearings are radians, positive to the
+// right (clockwise seen from above), so `left = drive + bearing` steers at it.
+
+/// The human link. `linked` is false while the bot drives itself.
+pub type Pilot { linked: bool, throttle: f64, steer: f64, a: bool, b: bool }
+
+/// One radar return, nearest first. `closing` is the range rate, positive when
+/// the gap shrinks. `mass` is in kilograms.
+pub type Contact { bearing: f64, range: f64, closing: f64, mass: f64 }
+
+pub type Sense {
+    /// Arena tick (60 Hz) and the step budget this call runs under.
+    tick: u64,
+    steps: u64,
+    upside_down: bool,
+    airborne: bool,
+    on_pad: bool,
+    /// True while the budget is cut by the pad, an EMP pulse or the Tesla pylon.
+    browned: bool,
+    /// Forward speed in m/s, yaw rate in rad/s (positive to the right), and the
+    /// z component of the body's up axis: 1 upright, 0 on its side, -1 inverted.
+    speed: f64,
+    yaw_rate: f64,
+    tilt: f64,
+    /// The Smelter Moat's nearest edge and the pad's centre.
+    rim_bearing: f64,
+    rim_range: f64,
+    pad_bearing: f64,
+    pad_range: f64,
+    /// Health of each blueprint part in order, 1 whole to 0 sheared off.
+    parts: Inline[f64, 24],
+    /// One entry per device slot, in blueprint order of the non-wheel devices.
+    /// Ram, Flipper and EmpPulse: 1 when ready to fire. Spinners: speed fraction.
+    ready: Inline[f64, 8],
+    /// Without a Radar part: the nearest bot inside 15 m. With one: up to eight inside 45 m.
+    radar: Inline[Contact, 8],
+    radar_n: u64
+}
+
+/// `left` and `right` are track throttles in -1 .. 1. `fire[slot]` triggers a
+/// Ram, Flipper or EmpPulse; `spin[slot]` is a spinner's throttle in 0 .. 1.
+pub type Cmd { left: f64, right: f64, fire: Inline[bool, 8], spin: Inline[f64, 8] }
+
+pub fn idle() -> Cmd {
+    Cmd(left: 0.0, right: 0.0, fire: [false, false, false, false, false, false, false, false], spin: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+}
+
+pub fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if float.lt(x, lo) { lo } else if float.gt(x, hi) { hi } else { x }
+}

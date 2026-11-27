@@ -1,0 +1,318 @@
+// Deterministic drills: small scripted scenes with a pass rule, run by
+// `hirsel test`, by `brownout drill`, and later by the MCP `run_drill` tool.
+
+pub type Drill { name: String, pass: bool, note: String }
+
+pub type Bench { bots: u64, parts: u64, ticks: u64, p50: u64, p99: u64, max: u64, mean: u64, brain_runs: u64, faults: u64, glitches: u64 }
+
+fn put(mut s: String, label: String, x: f64) {
+    string.push(mut s, label)
+    std.float.push_fixed64(mut s, x, 2)
+}
+
+fn count(mut s: String, label: String, n: u64) {
+    string.push(mut s, label)
+    string.push_u64(mut s, n)
+}
+
+/// An arena with the hazards and the moat cycle switched off.
+fn quiet(root: Dir, seed: u64) -> Result[arena.World, String] waits {
+    let mut w = roster.arena(root, seed)?
+    w.hazards_on = false
+    w.moat_period = 0
+    Ok(take w)
+}
+
+fn place(mut w: arena.World, design: u64, x: f64, y: f64, yaw: f64, client: u32) -> Result[u64, String] {
+    match arena.spawn_at(mut w, design, x, y, yaw, client) {
+        Some(slot) => Ok(slot),
+        None => Error("the arena has no free slot")
+    }
+}
+
+fn heading(b: arena.Bot) -> f64 { vec.atan2(b.m.x.y, b.m.x.x) }
+
+/// Full throttle for three seconds on open floor. A four-wheeled bot with a
+/// 9 m/s top speed should cover most of 27 m and neither veer nor tip.
+pub fn drive_straight(root: Dir) -> Result[Drill, String] waits {
+    let mut w = quiet(root, 1)?
+    let bot = place(mut w, roster.WEDGE, 30.0, -20.0, vec.PI * 0.5, 1)?
+    arena.set_auto(mut w, bot, 1, false)
+    for t in 0u64 .. 180 {
+        arena.steer(mut w, bot, 1, 1.0, 0.0, false, false)
+        arena.step(mut w)
+    }
+    let b = w.bots[bot]
+    let ahead = b.p.y + 20.0
+    let drift = float.abs(b.p.x - 30.0)
+    let veer = float.abs(vec.wrap(heading(b) - vec.PI * 0.5))
+    let speed = vec.dot(b.v, b.m.x)
+    let mut note = string.new()
+    put(mut note, "ahead ", ahead)
+    put(mut note, " m, drift ", drift)
+    put(mut note, " m, veer ", veer)
+    put(mut note, " rad, speed ", speed)
+    put(mut note, " m/s, up ", b.m.z.z)
+    let pass = b.live && float.gt(ahead, 18.0) && float.lt(ahead, 27.0) && float.lt(drift, 0.5) && float.lt(veer, 0.05)
+        && float.gt(speed, 7.5) && float.le(speed, 9.2) && float.gt(b.m.z.z, 0.97)
+    Ok(Drill(name: "drive_straight", pass: pass, note: take note))
+}
+
+/// A Flipper dropped on its back must put itself on its wheels with its own
+/// arm, driven by its own brain, well inside the turtle count-out.
+pub fn self_right(root: Dir) -> Result[Drill, String] waits {
+    let mut w = quiet(root, 2)?
+    let bot = place(mut w, roster.FLIPPER, -30.0, 10.0, 0.3, 0)?
+    arena.capsize(mut w, bot)
+    let mut inverted_at: u64 = 0
+    let mut upright_at: u64 = 0
+    for t in 0u64 .. 300 {
+        arena.step(mut w)
+        if !w.bots[bot].live { break }
+        if inverted_at == 0 && float.lt(w.bots[bot].m.z.z, -0.9) && w.bots[bot].scraping { inverted_at = t + 1 }
+        if inverted_at != 0 && upright_at == 0 && float.gt(w.bots[bot].m.z.z, 0.9) && w.bots[bot].wheels_down >= 3 { upright_at = t + 1 }
+    }
+    let b = w.bots[bot]
+    let mut note = string.new()
+    count(mut note, "on its back at tick ", inverted_at)
+    count(mut note, ", on its wheels at tick ", upright_at)
+    put(mut note, ", up ", b.m.z.z)
+    count(mut note, ", wheels down ", int.widen(b.wheels_down))
+    let pass = b.live && inverted_at != 0 && upright_at != 0 && float.gt(b.m.z.z, 0.9)
+    Ok(Drill(name: "self_right", pass: pass, note: take note))
+}
+
+/// A Wedge driven flat out into a parked dummy must move it, not stop dead
+/// against it or drive through it.
+pub fn shove_dummy(root: Dir) -> Result[Drill, String] waits {
+    let mut w = quiet(root, 3)?
+    let bot = place(mut w, roster.WEDGE, 20.0, 30.0, 0.0, 1)?
+    let dummy = place(mut w, roster.DUMMY, 27.0, 30.0, 0.0, 0)?
+    arena.set_auto(mut w, bot, 1, false)
+    let mut closest: f64 = 100.0
+    for t in 0u64 .. 240 {
+        arena.steer(mut w, bot, 1, 1.0, 0.0, false, false)
+        arena.step(mut w)
+        if w.bots[bot].live && w.bots[dummy].live {
+            closest = vec.min(closest, vec.len(vec.sub(w.bots[bot].p, w.bots[dummy].p)))
+        }
+    }
+    let a = w.bots[bot]
+    let d = w.bots[dummy]
+    let pushed = d.p.x - 27.0
+    let mut note = string.new()
+    put(mut note, "dummy pushed ", pushed)
+    put(mut note, " m, wedge at x ", a.p.x)
+    put(mut note, ", closest centres ", closest)
+    put(mut note, " m, wedge up ", a.m.z.z)
+    // Two solid half-metre slabs cannot have centres closer than their thickness,
+    // even with the dummy riding up the wedge.
+    let pass = a.live && d.live && float.gt(pushed, 4.0) && float.gt(closest, 0.45) && float.lt(a.p.x, d.p.x) && float.gt(a.m.z.z, 0.8)
+    Ok(Drill(name: "shove_dummy", pass: pass, note: take note))
+}
+
+/// A drum at speed driven into a dummy must throw it into the air, dent it,
+/// and lose most of its own spin doing so.
+pub fn spinner_hit(root: Dir) -> Result[Drill, String] waits {
+    let mut w = quiet(root, 4)?
+    let bot = place(mut w, roster.DRUM, -30.0, -30.0, 0.0, 1)?
+    let dummy = place(mut w, roster.DUMMY, -21.0, -30.0, 0.0, 0)?
+    arena.set_auto(mut w, bot, 1, false)
+    let rest = w.bots[dummy].p.z
+    let mut spun: f64 = 0.0
+    let mut after: f64 = -1.0
+    let mut lift: f64 = 0.0
+    let mut hits: u64 = 0
+    for t in 0u64 .. 420 {
+        // Spin up standing still, then charge.
+        let go: f64 = if t < 200 { 0.0 } else { 1.0 }
+        arena.steer(mut w, bot, 1, go, 0.0, false, false)
+        list.clear(mut w.events)
+        if hits == 0 { spun = w.bots[bot].devs[0].omega }
+        arena.step(mut w)
+        if !w.bots[bot].live || !w.bots[dummy].live { break }
+        for k in 0 .. list.len(w.events) {
+            if w.events[k].kind == arena.EV_HIT {
+                if hits == 0 { after = w.bots[bot].devs[0].omega }
+                hits += 1
+            }
+        }
+        lift = vec.max(lift, w.bots[dummy].p.z - rest)
+    }
+    let d = w.bots[dummy]
+    let mut worst: f64 = 1.0
+    for k in 0u64 .. 13 {
+        if parts.alive(d.mask, k) { worst = vec.min(worst, d.hp[k] / parts.hp(w.designs[roster.DUMMY].parts[k].kind)) } else { worst = 0.0 }
+    }
+    let mut note = string.new()
+    count(mut note, "hits ", hits)
+    put(mut note, ", drum rad/s before ", spun)
+    put(mut note, " after ", after)
+    put(mut note, ", dummy lifted ", lift)
+    put(mut note, " m, worst part health ", worst)
+    let pass = hits >= 1 && float.gt(spun, 200.0) && float.ge(after, 0.0) && float.lt(after, spun * 0.5) && float.gt(lift, 0.25) && float.lt(worst, 0.9)
+    Ok(Drill(name: "spinner_hit", pass: pass, note: take note))
+}
+
+fn wide(x: u32) -> u64 { int.widen(x) }
+
+fn vec_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+fn same(a: vec.V3, b: vec.V3) -> bool { float.eq(a.x, b.x) && float.eq(a.y, b.y) && float.eq(a.z, b.z) }
+
+fn scene(root: Dir, hostile: bool) -> Result[arena.World, String] waits {
+    let mut w = quiet(root, 5)?
+    let _ = place(mut w, roster.WEDGE, 30.0, 0.0, vec.PI, 0)?
+    let _ = place(mut w, roster.FLIPPER, 22.0, 9.0, -2.0, 0)?
+    let _ = place(mut w, roster.DRUM, 22.0, -9.0, 2.0, 0)?
+    let _ = place(mut w, roster.PLOW, 14.0, 0.0, 0.0, 0)?
+    let a = place(mut w, roster.GREMLIN_LOOP, 24.0, 3.0, 0.0, 0)?
+    let b = place(mut w, roster.GREMLIN_DIV, 24.0, -3.0, 0.0, 0)?
+    let c = place(mut w, roster.GREMLIN_OOM, 19.0, 0.0, 0.0, 0)?
+    if !hostile {
+        arena.lobotomize(mut w, a)
+        arena.lobotomize(mut w, b)
+        arena.lobotomize(mut w, c)
+    }
+    Ok(take w)
+}
+
+/// Three hostile ECUs (an infinite loop, a divide by zero, a gigabyte
+/// allocation) sit among four premades for ten seconds. Each must be stopped
+/// with its own fault, tick after tick, while the premades' bodies stay
+/// bit-for-bit where they are in the same scene with idle brains in the
+/// hostile chassis: a neighbour cannot tell a gremlin from a brick.
+pub fn containment(root: Dir) -> Result[Drill, String] waits {
+    let mut w = scene(root, true)?
+    let mut twin = scene(root, false)?
+    let mut diverged: u64 = 0
+    let mut lived: Inline[u64, 3] = [0; 3]
+    for t in 0u64 .. 600 {
+        arena.step(mut w)
+        arena.step(mut twin)
+        for g in 0u64 .. 3 { if w.bots[4 + g].live { lived[g] += 1 } }
+        if diverged == 0 {
+            for i in 0u64 .. 7 {
+                let a = w.bots[i]
+                let b = twin.bots[i]
+                if a.live != b.live || !same(a.p, b.p) || !same(a.v, b.v) || !same(a.w, b.w) || !float.eq(a.q.w, b.q.w) { diverged = t + 1 }
+            }
+        }
+    }
+    let mut moved: f64 = 0.0
+    let mut neighbour_faults: u64 = 0
+    for i in 0u64 .. 4 {
+        neighbour_faults += int.widen(w.bots[i].faults)
+        moved = vec.max(moved, vec.len(w.bots[i].v))
+    }
+    let looped = w.bots[4]
+    let divided = w.bots[5]
+    let hogged = w.bots[6]
+    let mut note = string.new()
+    count(mut note, "diverged at tick ", diverged)
+    count(mut note, ", neighbour faults ", neighbour_faults)
+    count(mut note, ", loop faults ", int.widen(looped.faults))
+    count(mut note, " kind ", int.widen(looped.fault))
+    count(mut note, ", div faults ", int.widen(divided.faults))
+    count(mut note, " kind ", int.widen(divided.fault))
+    count(mut note, ", oom faults ", int.widen(hogged.faults))
+    count(mut note, " kind ", int.widen(hogged.fault))
+    count(mut note, ", brain runs ", w.brain_runs)
+    count(mut note, ", gremlin ticks alive ", lived[0])
+    count(mut note, " ", lived[1])
+    count(mut note, " ", lived[2])
+    // A faulted ECU stalls 90 ticks and runs again on its next 30 Hz slot, so a
+    // gremlin faults once every 92 ticks for as long as its chassis survives
+    // the premades around it.
+    let pass = diverged == 0 && neighbour_faults == 0 && w.brain_runs > 1000
+        && looped.fault == brains.OUT_OF_TIME && wide(looped.faults) >= vec_max(1, lived[0] / 92)
+        && divided.fault == brains.DIVISION && wide(divided.faults) >= vec_max(1, lived[1] / 92)
+        && hogged.fault == brains.CAPACITY && wide(hogged.faults) >= vec_max(1, lived[2] / 92)
+        && twin.faults == 0
+    Ok(Drill(name: "containment", pass: pass, note: take note))
+}
+
+/// Sixty premades fight for thirty seconds with every hazard on. The sim must
+/// stay finite (no glitch respawns), keep its population, and see real fights.
+pub fn melee(root: Dir) -> Result[Drill, String] waits {
+    let mut w = roster.arena(root, 6)?
+    w.floor = 60
+    for i in 0u64 .. roster.PREMADES { list.push(mut w.roster, int.truncate(i)) }
+    let mut hits: u64 = 0
+    let mut shears: u64 = 0
+    let mut kills: u64 = 0
+    for t in 0u64 .. 1800 {
+        list.clear(mut w.events)
+        arena.step(mut w)
+        for k in 0 .. list.len(w.events) {
+            let kind = w.events[k].kind
+            if kind == arena.EV_HIT { hits += 1 }
+            if kind == arena.EV_SHEAR { shears += 1 }
+            if kind == arena.EV_KILL { kills += 1 }
+        }
+    }
+    let live = arena.live_count(w)
+    let mut note = string.new()
+    count(mut note, "live ", live)
+    count(mut note, ", hits ", hits)
+    count(mut note, ", shears ", shears)
+    count(mut note, ", kills ", kills)
+    count(mut note, ", ECU faults ", w.faults)
+    count(mut note, ", glitches ", w.glitches)
+    let pass = w.glitches == 0 && live >= 50 && live <= 60 && hits >= 5
+    Ok(Drill(name: "melee", pass: pass, note: take note))
+}
+
+/// Times `ticks` arena ticks with `bots` premades fighting, after a warm-up.
+pub fn bench(root: Dir, clock: Clock, bots: u64, ticks: u64) -> Result[Bench, String] waits {
+    let mut w = roster.arena(root, 7)?
+    w.floor = bots
+    for i in 0u64 .. roster.PREMADES { list.push(mut w.roster, int.truncate(i)) }
+    // The floor admits one arrival every six ticks; fill it directly.
+    for i in 0 .. bots {
+        let _ = arena.spawn(mut w, i % roster.PREMADES, 0)
+    }
+    for t in 0u64 .. 180 {
+        list.clear(mut w.events)
+        arena.step(mut w)
+    }
+    let mut times: List[u64] = list.with_capacity(ticks)
+    let mut total: u64 = 0
+    for t in 0 .. ticks {
+        list.clear(mut w.events)
+        let t0 = host.mono_ns(clock)
+        arena.step(mut w)
+        let us = (host.mono_ns(clock) - t0) / 1000
+        total += us
+        list.push(mut times, us)
+    }
+    list.sort_stable(mut times, fn(a: u64, b: u64) -> Order { order.compare(a, b) })
+    Ok(Bench(
+        bots: arena.live_count(w), parts: arena.part_count(w), ticks: ticks,
+        p50: times[ticks / 2], p99: times[ticks * 99 / 100], max: times[ticks - 1], mean: total / ticks,
+        brain_runs: w.brain_runs, faults: w.faults, glitches: w.glitches
+    ))
+}
+
+pub fn bench_line(b: Bench) -> String {
+    let mut s = string.new()
+    count(mut s, "bots ", b.bots)
+    count(mut s, ", parts ", b.parts)
+    count(mut s, ", ticks ", b.ticks)
+    count(mut s, ", tick us p50 ", b.p50)
+    count(mut s, " p99 ", b.p99)
+    count(mut s, " max ", b.max)
+    count(mut s, " mean ", b.mean)
+    count(mut s, ", brain runs ", b.brain_runs)
+    count(mut s, ", ECU faults ", b.faults)
+    count(mut s, ", glitches ", b.glitches)
+    s
+}
+
+pub fn line(d: Drill) -> String {
+    let mut s = string.from(if d.pass { "PASS " } else { "FAIL " })
+    string.push(mut s, d.name)
+    string.push(mut s, ": ")
+    string.push(mut s, d.note)
+    s
+}

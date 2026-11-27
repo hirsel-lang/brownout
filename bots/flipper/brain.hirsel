@@ -1,0 +1,39 @@
+// FLIPPER: the clip machine. Slides its plate under a target and fires the arm
+// (slot 0). The same arm rights the bot: upside down, the arm fires into the
+// floor and the reaction throws it back onto its wheels.
+
+pub type Memory { inverted: u64 }
+
+pub fn boot() -> Memory { Memory(inverted: 0) }
+
+pub fn tick(pilot: botapi.abi.Pilot, s: botapi.abi.Sense, m: Memory) -> (botapi.abi.Cmd, Memory) {
+    let mut cmd = botapi.abi.idle()
+    let inverted = if s.upside_down { m.inverted + 1 } else { 0 }
+    let armed = float.ge(s.ready[0], 1.0)
+    let mut drive: f64 = 0.0
+    let mut turn: f64 = 0.0
+    let mut fire = false
+    if pilot.linked {
+        drive = pilot.throttle
+        turn = pilot.steer
+        fire = pilot.a
+    } else if s.upside_down {
+        // Wait for the tumble to settle, then punch the floor.
+        fire = inverted > 10 && !s.airborne
+    } else if float.lt(s.rim_range, 6.0) && float.lt(float.abs(s.rim_bearing), 1.7) {
+        drive = 0.35
+        turn = if float.gt(s.rim_bearing, 0.0) { -1.0 } else { 1.0 }
+    } else if s.radar_n > 0 {
+        let t = s.radar[0]
+        turn = botapi.abi.clamp(t.bearing * 2.2, -1.0, 1.0)
+        drive = if float.lt(float.abs(t.bearing), 0.8) { 1.0 } else { 0.2 }
+        fire = float.lt(t.range, 2.5) && float.lt(float.abs(t.bearing), 0.4)
+    } else {
+        turn = botapi.abi.clamp(s.pad_bearing * 1.5, -1.0, 1.0)
+        drive = if float.gt(s.pad_range, 9.0) { 0.8 } else { 0.3 }
+    }
+    cmd.fire[0] = fire && armed
+    cmd.left = botapi.abi.clamp(drive + turn, -1.0, 1.0)
+    cmd.right = botapi.abi.clamp(drive - turn, -1.0, 1.0)
+    (cmd, Memory(inverted: inverted))
+}

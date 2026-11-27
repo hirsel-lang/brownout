@@ -1,0 +1,11 @@
+// Hostile sample: divides by zero. `isolate` catches the Division failure.
+
+pub type Memory { n: u64 }
+
+pub fn boot() -> Memory { Memory(n: 0) }
+
+pub fn tick(pilot: botapi.abi.Pilot, s: botapi.abi.Sense, m: Memory) -> (botapi.abi.Cmd, Memory) {
+    let zero: u64 = s.tick - s.tick
+    let q: u64 = 7 / zero
+    (botapi.abi.idle(), Memory(n: q))
+}

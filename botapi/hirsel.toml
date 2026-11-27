@@ -1,0 +1,7 @@
+[package]
+name = "botapi"
+major = 1
+charge = "charge-v1"
+
+[sources]
+"abi.hirsel" = "abi"

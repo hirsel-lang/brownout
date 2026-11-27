@@ -1,0 +1,500 @@
+// Brownout server and command line.
+//
+//   brownout [serve] [--listen ip:port] [--bots N]   the arena, its web client and /hirsel
+//   brownout drill [name]                            run the deterministic drills
+//   brownout bench [--bots N] [--ticks N]            time the arena tick
+//   brownout check <blueprint.json> [brain.hirsel]   blueprint and ECU source checker
+//
+// One task owns the arena and steps it at 60 Hz. Each connection is a task
+// pair (reader and writer) that talks to the arena task over channels, so a
+// slow or hostile client can only fill its own eight-message queue.
+
+const TICK_NS: u64 = 16666667
+const RING: u64 = 600
+
+type Blob: shareable + send { b: Bytes }
+type Out: send = Shared(Arc[Blob]) | Own(Bytes)
+type ClientMsg: send = Join(u32, Sender[Out]) | Leave(u32) | Input(u32, i8, i8, u8) | Spawn(u32, u8) | Auto(u32, bool) | Select(u32, u16) | Despawn(u32)
+
+type Client { id: u32, tx: Sender[Out], alive: bool, selected: u16 }
+
+type WorldArgs: send { rx: Receiver[ClientMsg], clock: Clock, root: Dir, floor: u64, up: Sender[()], out: Stdout }
+
+fn say(out: Stdout, s: String) waits {
+    let mut line = string.from(s)
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+}
+
+fn axis(x: i8) -> f64 {
+    let f: f64 = float.from_int(x)
+    f / 127.0
+}
+
+fn us32(ns: u64) -> u32 {
+    let us = ns / 1000
+    if us > 4294967295 { 4294967295 } else { int.truncate(us) }
+}
+
+/// p50, p99 and max of the last ten seconds of tick times.
+fn measure(ring: List[u32], n: u64, hz10: u16) -> wire.Metrics {
+    if n == 0 { return wire.Metrics(hz10: hz10, p50: 0, p99: 0, max: 0) }
+    let mut sorted: List[u32] = list.with_capacity(n)
+    for i in 0 .. n { list.push(mut sorted, ring[i]) }
+    list.sort_stable(mut sorted, fn(a: u32, b: u32) -> Order { order.compare(a, b) })
+    wire.Metrics(hz10: hz10, p50: sorted[n / 2], p99: sorted[n * 99 / 100], max: sorted[n - 1])
+}
+
+fn apply(mut w: arena.World, mut clients: List[Client], take msg: ClientMsg) {
+    match take msg {
+        Join(id, take tx) => {
+            let _ = channel.try_send(tx, Own(wire.welcome(w, id)))
+            list.push(mut clients, Client(id: id, tx: take tx, alive: true, selected: arena.NOBODY))
+        },
+        Leave(id) => {
+            arena.orphan(mut w, id)
+            for i in 0 .. list.len(clients) { if clients[i].id == id { clients[i].alive = false } }
+        },
+        Input(id, throttle, turn, buttons) => {
+            if let Some(slot) = arena.bot_of(w, id) {
+                arena.steer(mut w, slot, id, axis(throttle), axis(turn), buttons & 1 != 0, buttons & 2 != 0)
+            }
+        },
+        Spawn(id, design) => {
+            let d: u64 = int.widen(design)
+            if d < roster.PREMADES {
+                if let Some(old) = arena.bot_of(w, id) { arena.scrap(mut w, old, arena.WITHDRAWN) }
+                if let Some(slot) = arena.spawn(mut w, d, id) { arena.set_auto(mut w, slot, id, false) }
+            }
+        },
+        Auto(id, on) => {
+            if let Some(slot) = arena.bot_of(w, id) { arena.set_auto(mut w, slot, id, on) }
+        },
+        Select(id, slot) => {
+            for i in 0 .. list.len(clients) { if clients[i].id == id { clients[i].selected = slot } }
+        },
+        Despawn(id) => {
+            if let Some(slot) = arena.bot_of(w, id) { arena.scrap(mut w, slot, arena.WITHDRAWN) }
+        },
+    }
+}
+
+/// Sends the shared snapshot and each client's own view, dropping clients
+/// that have gone. A client whose queue is full simply misses this one.
+fn broadcast(w: arena.World, mut clients: List[Client], m: wire.Metrics) {
+    let blob = arc.new(Blob(b: wire.snapshot(w, m)))
+    let mut i: u64 = 0
+    while i < list.len(clients) {
+        let mut gone = !clients[i].alive
+        if !gone {
+            match channel.try_send(clients[i].tx, Shared(arc.share(blob))) {
+                Ok(()) => {
+                    let id = clients[i].id
+                    let chosen = clients[i].selected
+                    let selected: u16 = if chosen != arena.NOBODY { chosen } else {
+                        match arena.bot_of(w, id) { Some(slot) => int.truncate(slot), None => w.hottest }
+                    }
+                    let _ = channel.try_send(clients[i].tx, Own(wire.own(w, id, selected)))
+                },
+                Error(Full(_)) => {},
+                Error(Closed(_)) => { gone = true },
+            }
+        }
+        if gone {
+            let last = list.len(clients) - 1
+            list.swap(mut clients, i, last)
+            let _ = list.pop(mut clients)
+        } else { i += 1 }
+    }
+}
+
+fn world_loop(take wa: WorldArgs) -> () waits {
+    let WorldArgs(rx: take rx, clock: clock, root: root, floor: floor, up: take up, out: out) = take wa
+    let mut w = match roster.arena(root, 2026) {
+        Ok(take w) => take w,
+        Error(take e) => { say(out, e); return },
+    }
+    w.floor = floor
+    for i in 0u64 .. roster.PREMADES { list.push(mut w.roster, int.truncate(i)) }
+    for i in 0 .. floor { let _ = arena.spawn(mut w, i % roster.PREMADES, 0) }
+    list.clear(mut w.events)
+    let mut clients: List[Client] = list.new()
+    let mut ring: List[u32] = list.new()
+    list.fill(mut ring, RING, 0)
+    let mut metrics = wire.Metrics(hz10: 600, p50: 0, p99: 0, max: 0)
+    let mut next_ns = host.mono_ns(clock)
+    let mut second_ns = next_ns
+    loop {
+        let now = host.mono_ns(clock)
+        if now < next_ns { host.sleep_until(clock, next_ns) }
+        // Far behind (a stalled host): drop the backlog instead of sprinting.
+        if now > next_ns + 15 * TICK_NS { next_ns = now }
+        next_ns = next_ns + TICK_NS
+        loop {
+            match channel.try_receive(rx) {
+                Ok(take msg) => apply(mut w, mut clients, take msg),
+                Error(_) => break,
+            }
+        }
+        let t0 = host.mono_ns(clock)
+        arena.step(mut w)
+        let t1 = host.mono_ns(clock)
+        ring[w.tick % RING] = us32(t1 - t0)
+        if w.tick % 60 == 0 {
+            let span = t1 - second_ns
+            second_ns = t1
+            let hz10: u64 = if span == 0 { 600 } else { 600000000000 / span }
+            let n = if w.tick < RING { w.tick } else { RING }
+            metrics = measure(ring, n, if hz10 > 65535 { 65535 } else { int.truncate(hz10) })
+        }
+        if w.tick % 3 == 0 {
+            if list.len(clients) > 0 { broadcast(w, mut clients, metrics) }
+            list.clear(mut w.events)
+        }
+    }
+    let _ = channel.try_send(up, ())
+}
+
+fn eq(path: Bytes, s: String) -> bool { path == string.as_bytes(s) }
+
+fn asset(name: String, ct: String) -> Option[std.wsock.Asset] {
+    Some(std.wsock.Asset(name: string.from(name), content_type: string.from(ct)))
+}
+
+fn bot_file(path: Bytes, prefix: String, suffix: String, file: String, ct: String) -> Option[std.wsock.Asset] {
+    for i in 0 .. roster.COUNT {
+        let mut want = string.from(prefix)
+        string.push(mut want, roster.dir_name(i))
+        string.push(mut want, suffix)
+        if eq(path, want) {
+            let mut name = string.from("bots/")
+            string.push(mut name, roster.dir_name(i))
+            string.push(mut name, file)
+            return Some(std.wsock.Asset(name: take name, content_type: string.from(ct)))
+        }
+    }
+    None
+}
+
+/// The fixed map from URL paths to files under the granted directory.
+fn web_asset(path: Bytes) -> Option[std.wsock.Asset] {
+    let js = "text/javascript; charset=utf-8"
+    let plain = "text/plain; charset=utf-8"
+    if eq(path, "/") || eq(path, "/index.html") { return asset("web/index.html", "text/html; charset=utf-8") }
+    if eq(path, "/app.js") { return asset("web/app.js", js) }
+    if eq(path, "/wire.js") { return asset("web/wire.js", js) }
+    if eq(path, "/style.css") { return asset("web/style.css", "text/css; charset=utf-8") }
+    if eq(path, "/vendor/three.module.min.js") { return asset("web/vendor/three.module.min.js", js) }
+    if eq(path, "/vendor/three.core.min.js") { return asset("web/vendor/three.core.min.js", js) }
+    if eq(path, "/abi.hirsel") { return asset("botapi/abi.hirsel", plain) }
+    if let Some(take a) = bot_file(path, "/src/", ".hirsel", "/brain.hirsel", plain) { return Some(take a) }
+    bot_file(path, "/blueprint/", ".json", "/blueprint.json", "application/json")
+}
+
+type ReadArgs: send { id: u32, reader: std.wsock.Reader, world: Sender[ClientMsg], pong: Sender[std.websocket.Control], clock: Clock }
+
+fn s8(b: u8) -> i8 { int.truncate(b) }
+
+fn decode(id: u32, b: Bytes) -> Option[ClientMsg] {
+    let n = list.len(b)
+    if n == 0 { return None }
+    let k = b[0]
+    if k == wire.INPUT && n >= 4 { return Some(Input(id, s8(b[1]), s8(b[2]), b[3])) }
+    if k == wire.SPAWN && n >= 2 { return Some(Spawn(id, b[1])) }
+    if k == wire.AUTO && n >= 2 { return Some(Auto(id, b[1] != 0)) }
+    if k == wire.SELECT && n >= 3 { return Some(Select(id, list.word_le(b, 1))) }
+    if k == wire.DESPAWN { return Some(Despawn(id)) }
+    None
+}
+
+fn read_loop(take a: ReadArgs) -> () waits {
+    let ReadArgs(id: id, reader: take r0, world: take world, pong: take pong, clock: clock) = take a
+    let mut reader = take r0
+    loop {
+        let deadline = At(clock, host.mono_ns(clock) + 20000000000)
+        match std.wsock.read(mut reader, deadline) {
+            Ok(take ev) => match take ev {
+                Message(take b) => {
+                    if let Some(take m) = decode(id, b) { let _ = channel.try_send(world, take m) }
+                },
+                Ping(take c) => { let _ = channel.try_send(pong, take c) },
+                Closed(_) => break,
+                Ended => break,
+                Reject(_) => break,
+                _ => {},
+            },
+            Error(_) => break,
+        }
+    }
+    let _ = channel.try_send(world, Leave(id))
+}
+
+type ConnArgs: send { id: u32, socket: Socket, peer: Ip, slot: std.wsock.Pending, site: Dir, clock: Clock, tasks: Tasks, config: std.wsock.Config, world: Sender[ClientMsg], done: Sender[u32] }
+
+fn serve_conn(take ca: ConnArgs) -> () waits {
+    let ConnArgs(id: id, socket: take sock, peer: peer, slot: take slot, site: site_dir, clock: clock, tasks: tasks, config: config, world: take world, done: take done) = take ca
+    converse(id, take sock, peer, take slot, site_dir, clock, tasks, config, take world)
+    let _ = channel.try_send(done, id)
+}
+
+fn converse(id: u32, take sock: Socket, peer: Ip, take slot: std.wsock.Pending, site_dir: Dir, clock: Clock, tasks: Tasks, config: std.wsock.Config, take world: Sender[ClientMsg]) waits {
+    let now = host.mono_ns(clock)
+    let site = Some(std.wsock.Site(dir: site_dir, find: web_asset))
+    let up = match std.wsock.server_with_site(take sock, take slot, peer, list.new(), config, clock, now, site,
+        scoped fn(_p: Bytes) -> Result[Option[(bool, String)], Capacity] { Ok(None) },
+        scoped fn(_ip: Ip) -> bool { true }) {
+        Ok(take u) => take u,
+        Error(_) => return,
+    }
+    let Some(take upgraded) = take up else { return }
+    let std.wsock.Upgraded(reader: take reader0, writer: take writer0, pending: take pend, ..) = take upgraded
+    let mut reader = take reader0
+    // Application Hello: the first binary message must be [1, 'B', 'R', version].
+    let hello_by = At(clock, host.mono_ns(clock) + 10000000000)
+    let mut ok = false
+    loop {
+        match std.wsock.read(mut reader, hello_by) {
+            Ok(take ev) => match take ev {
+                Message(take b) => { ok = list.len(b) >= 4 && b[0] == wire.HELLO && b[1] == 66 && b[2] == 82 && b[3] == wire.VERSION; break },
+                Ping(_) => {},
+                Pong(_) => {},
+                Need => {},
+                _ => break,
+            },
+            Error(_) => break,
+        }
+    }
+    if !ok { return }
+    std.wsock.hello_accepted(take pend)
+    let (otx, orx): (Sender[Out], Receiver[Out]) = channel.new(16)
+    let (ptx, prx): (Sender[std.websocket.Control], Receiver[std.websocket.Control]) = channel.new(4)
+    let _ = channel.try_send(world, Join(id, take otx))
+    let mut rtask = task.spawn(tasks, bytes 1048576, ReadArgs(id: id, reader: take reader, world: channel.sender(world), pong: take ptx, clock: clock), read_loop)
+    let mut writer = take writer0
+    let mut failed = false
+    match std.wsock.outbound(Server, config, None) {
+        Ok(take ob) => {
+            let mut outbound = take ob
+            while !failed {
+                while let Ok(take c) = channel.try_receive(prx) { std.wsock.pong(mut writer, take c) }
+                let enc = match channel.receive(orx) {
+                    Ok(take o) => match take o {
+                        Shared(take blob) => std.wsock.encode(mut outbound, true, 2u8, blob.b),
+                        Own(take b) => std.wsock.encode(mut outbound, true, 2u8, b),
+                    },
+                    Error(_) => break,
+                }
+                let frame = match take enc { Ok(take f) => take f, Error(_) => break }
+                if let Error(_) = std.wsock.stage(mut writer, take frame) { break }
+                let dl = At(clock, host.mono_ns(clock) + 5000000000)
+                let mut done = false
+                while !done {
+                    match std.wsock.flush(mut writer, mut outbound, dl) {
+                        Ok(idle) => { done = idle },
+                        Error(_) => { failed = true; break },
+                    }
+                }
+            }
+        },
+        Error(_) => {},
+    }
+    let _ = channel.try_send(world, Leave(id))
+    task.cancel(mut rtask)
+    let _ = task.join(take rtask)
+}
+
+type Opts { words: List[String], addr: Addr, bots: u64, ticks: u64 }
+
+fn number(s: String, fallback: u64) -> u64 {
+    match std.int.parse_uint(s, 10) { Ok(n) => n, Error(_) => fallback }
+}
+
+fn options(a: Args) -> Opts {
+    let mut o = Opts(words: list.new(), addr: Addr(ip: V4(0x7f000001), port: 8097), bots: 60, ticks: 600)
+    let n = args.len(a)
+    let mut i: u64 = 0
+    while i < n {
+        let k = option.unwrap(args.get(a, i))
+        if std.string.starts_with(k, "--") && i + 1 < n {
+            let v = option.unwrap(args.get(a, i + 1))
+            if k == "--listen" {
+                if let Some((ip_s, port_s)) = std.string.split_once(v, ":") {
+                    if let Some(ip) = std.ingress_policy.parse_ip(ip_s) {
+                        if let Ok(port) = (int.parse(port_s) : Result[u16, ParseError]) { o.addr = Addr(ip: ip, port: port) }
+                    }
+                }
+            }
+            if k == "--bots" { o.bots = number(v, 60) }
+            if k == "--ticks" { o.ticks = number(v, 600) }
+            i += 2
+        } else {
+            list.push(mut o.words, string.from(k))
+            i += 1
+        }
+    }
+    if o.bots > 200 { o.bots = 200 }
+    if o.ticks < 100 { o.ticks = 100 }
+    o
+}
+
+fn run_drill(root: Dir, out: Stdout, which: u64) -> bool waits {
+    let r = if which == 0 { drill.drive_straight(root) } else if which == 1 { drill.self_right(root) }
+        else if which == 2 { drill.shove_dummy(root) } else if which == 3 { drill.spinner_hit(root) }
+        else if which == 4 { drill.containment(root) } else { drill.melee(root) }
+    match r {
+        Ok(d) => { say(out, drill.line(d)); d.pass },
+        Error(e) => { say(out, e); false },
+    }
+}
+
+fn drill_name(which: u64) -> String {
+    if which == 0 { "drive_straight" } else if which == 1 { "self_right" } else if which == 2 { "shove_dummy" }
+    else if which == 3 { "spinner_hit" } else if which == 4 { "containment" } else { "melee" }
+}
+
+fn drills(root: Dir, out: Stdout, name: String) -> bool waits {
+    let mut all = true
+    let mut ran: u64 = 0
+    for which in 0u64 .. 6 {
+        if name == "all" || name == drill_name(which) {
+            ran += 1
+            if !run_drill(root, out, which) { all = false }
+        }
+    }
+    if ran == 0 { say(out, "drills: drive_straight self_right shove_dummy spinner_hit containment melee") }
+    all && ran > 0
+}
+
+fn check_files(root: Dir, out: Stdout, blueprint: String, brain: Option[String]) -> bool waits {
+    let src = match std.file.read_string(root, blueprint) {
+        Ok(take s) => take s,
+        Error(_) => { say(out, "cannot read the blueprint"); return false },
+    }
+    let d = match parts.parse(src) {
+        Ok(take d) => take d,
+        Error(take e) => { say(out, e); return false },
+    }
+    let report = parts.check(d)
+    let _ = stdout.write(out, parts.ascii(d))
+    let mut line = string.from(d.name)
+    string.push(mut line, ": cost ")
+    string.push_u64(mut line, report.cost)
+    string.push(mut line, "/100, mass ")
+    std.float.push_fixed64(mut line, report.mass, 0)
+    string.push(mut line, " kg, structural ")
+    string.push_u64(mut line, report.structural)
+    string.push(mut line, "/14, wheels ")
+    string.push_u64(mut line, report.wheels)
+    string.push(mut line, ", devices ")
+    string.push_u64(mut line, report.devices)
+    string.push(mut line, ", collision proxies ")
+    string.push_u64(mut line, report.proxies)
+    string.push(mut line, "/6, ground contacts ")
+    string.push_u64(mut line, report.contacts)
+    say(out, line)
+    let mut ok = list.len(report.errors) == 0
+    for i in 0 .. list.len(report.errors) {
+        let mut e = string.from("  refused: ")
+        string.push(mut e, report.errors[i])
+        say(out, e)
+    }
+    if let Some(path) = brain {
+        match std.file.read_string(root, path) {
+            Ok(code) => {
+                let found = lint.check(code)
+                for i in 0 .. list.len(found) {
+                    let mut e = string.from("  ECU refused: ")
+                    string.push(mut e, found[i])
+                    say(out, e)
+                }
+                if list.len(found) > 0 { ok = false } else { say(out, "  ECU source fits the v1 profile") }
+            },
+            Error(_) => { say(out, "cannot read the ECU source"); ok = false },
+        }
+    }
+    say(out, if ok { "accepted" } else { "refused" })
+    ok
+}
+
+type Conn { id: u32, h: Task[()] }
+
+fn serve(net: Net, root: Dir, clock: Clock, tasks: Tasks, out: Stdout, o: Opts) -> Result[(), Exit] waits {
+    let (l0, at) = match host.listen(net, o.addr, 128) {
+        Ok(take p) => take p,
+        Error(_) => { say(out, "brownout: cannot listen on that address"); return Error(Exit(status: 1)) },
+    }
+    let mut listener = take l0
+    let mut cfg = std.wsock.defaults()
+    cfg.max_frame = 262144
+    let pool = match std.wsock.pending(cfg) { Ok(take p) => take p, Error(_) => return Error(Exit(status: 1)) }
+    let (wtx, wrx): (Sender[ClientMsg], Receiver[ClientMsg]) = channel.new(1024)
+    let (uptx, uprx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (dtx, drx): (Sender[u32], Receiver[u32]) = channel.new(1024)
+    let world = task.spawn(tasks, bytes 268435456, WorldArgs(rx: take wrx, clock: clock, root: root, floor: o.bots, up: take uptx, out: out), world_loop)
+    let mut line = string.from("brownout: listening on port ")
+    string.push_u64(mut line, int.widen(at.port))
+    string.push(mut line, ", ")
+    string.push_u64(mut line, o.bots)
+    string.push(mut line, " premade bots")
+    say(out, line)
+    let site = host.read_only(root)
+    let mut next_id: u32 = 1
+    let mut conns: List[Conn] = list.new()
+    loop {
+        // Reap finished connections so their task handles do not pile up.
+        while let Ok(id) = channel.try_receive(drx) {
+            let mut i: u64 = 0
+            while i < list.len(conns) {
+                if conns[i].id == id {
+                    let last = list.len(conns) - 1
+                    list.swap(mut conns, i, last)
+                    if let Some(take c) = list.pop(mut conns) {
+                        let Conn(h: take h, ..) = take c
+                        let _ = task.join(take h)
+                    }
+                    break
+                }
+                i += 1
+            }
+        }
+        // The arena task holds the only sender; a closed channel means it ended.
+        if let Error(Closed) = channel.try_receive(uprx) { break }
+        let until = At(clock, host.mono_ns(clock) + 500000000)
+        let (take sock, peer) = match host.accept(mut listener, until) { Ok(take p) => take p, Error(_) => continue }
+        let slot = match std.wsock.acquire(pool) { Ok(take s) => take s, Error(_) => continue }
+        let Some(take lease) = take slot else {
+            let _ = std.wsock.refuse_socket(take sock, 503, At(clock, host.mono_ns(clock) + 2000000000))
+            continue
+        }
+        let id = next_id
+        next_id = int.wrapping_add(next_id, 1)
+        if next_id == 0 { next_id = 1 }
+        let conn = task.spawn(tasks, bytes 4194304, ConnArgs(id: id, socket: take sock, peer: peer.ip, slot: take lease, site: site, clock: clock, tasks: tasks, config: cfg, world: channel.sender(wtx), done: channel.sender(dtx)), serve_conn)
+        list.push(mut conns, Conn(id: id, h: take conn))
+    }
+    say(out, "brownout: the arena task ended")
+    let _ = task.join(take world)
+    Error(Exit(status: 1))
+}
+
+pub fn main(net: Net, root: Dir, clock: Clock, tasks: Tasks, argv: Args, out: Stdout) -> Result[(), Exit] waits {
+    let o = options(argv)
+    let cmd = if list.len(o.words) > 0 { string.from(o.words[0]) } else { string.from("serve") }
+    if cmd == "serve" { return serve(net, root, clock, tasks, out, o) }
+    if cmd == "drill" {
+        let name = if list.len(o.words) > 1 { string.from(o.words[1]) } else { string.from("all") }
+        return if drills(root, out, name) { Ok(()) } else { Error(Exit(status: 1)) }
+    }
+    if cmd == "bench" {
+        return match drill.bench(root, clock, o.bots, o.ticks) {
+            Ok(b) => { say(out, drill.bench_line(b)); Ok(()) },
+            Error(e) => { say(out, e); Error(Exit(status: 1)) },
+        }
+    }
+    if cmd == "check" && list.len(o.words) > 1 {
+        let brain = if list.len(o.words) > 2 { Some(string.from(o.words[2])) } else { None }
+        return if check_files(root, out, o.words[1], brain) { Ok(()) } else { Error(Exit(status: 1)) }
+    }
+    say(out, "usage: brownout [serve] [--listen ip:port] [--bots N] | drill [name] | bench [--bots N] [--ticks N] | check <blueprint.json> [brain.hirsel]")
+    Error(Exit(status: 2))
+}

@@ -1,0 +1,56 @@
+// DRUM: a vertical drum (slot 0) that throws whatever it bites straight up.
+// It scores every radar return and picks the one it can reach soonest, holds
+// off while the drum is slow, and charges once it sings. The spinning drum is a
+// gyroscope: turn too hard and the bot lifts a wheel.
+
+pub type Memory { target_bearing: f64 }
+
+pub fn boot() -> Memory { Memory(target_bearing: 0.0) }
+
+/// Seconds until we could be on a contact: range over closing speed, plus the
+/// time it takes to turn onto it.
+fn eta(t: botapi.abi.Contact, speed: f64) -> f64 {
+    let v = botapi.abi.clamp(speed + t.closing, 2.0, 14.0)
+    t.range / v + float.abs(t.bearing) * 0.6
+}
+
+pub fn tick(pilot: botapi.abi.Pilot, s: botapi.abi.Sense, m: Memory) -> (botapi.abi.Cmd, Memory) {
+    let mut cmd = botapi.abi.idle()
+    let mut next = m
+    let mut drive: f64 = 0.0
+    let mut turn: f64 = 0.0
+    cmd.spin[0] = if pilot.linked && pilot.b { 0.0 } else { 1.0 }
+    if pilot.linked {
+        drive = pilot.throttle
+        turn = pilot.steer
+    } else if float.lt(s.rim_range, 7.0) && float.lt(float.abs(s.rim_bearing), 1.7) {
+        drive = 0.35
+        turn = if float.gt(s.rim_bearing, 0.0) { -1.0 } else { 1.0 }
+    } else if s.radar_n > 0 {
+        let mut best: u64 = 0
+        let mut best_eta = eta(s.radar[0], s.speed)
+        let mut i: u64 = 1
+        while i < s.radar_n {
+            let e = eta(s.radar[i], s.speed)
+            if float.lt(e, best_eta) {
+                best = i
+                best_eta = e
+            }
+            i += 1
+        }
+        let t = s.radar[best]
+        next.target_bearing = t.bearing
+        // Gentle steering: the drum punishes a hard turn at speed.
+        turn = botapi.abi.clamp(t.bearing * 1.4, -0.7, 0.7)
+        let sung = float.gt(s.ready[0], 0.55)
+        drive = if !sung && float.lt(t.range, 7.0) { -0.6 }
+            else if float.lt(float.abs(t.bearing), 0.7) { 1.0 }
+            else { 0.15 }
+    } else {
+        turn = botapi.abi.clamp(s.pad_bearing * 1.2, -0.7, 0.7)
+        drive = if float.gt(s.pad_range, 10.0) { 0.7 } else { 0.25 }
+    }
+    cmd.left = botapi.abi.clamp(drive + turn, -1.0, 1.0)
+    cmd.right = botapi.abi.clamp(drive - turn, -1.0, 1.0)
+    (cmd, next)
+}

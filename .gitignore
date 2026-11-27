@@ -1,0 +1,10 @@
+.env
+.env.*
+.hirsel-core/
+.hirsel-debug/
+brownout
+*.dwp
+*.dwo
+.DS_Store
+__pycache__/
+node_modules/

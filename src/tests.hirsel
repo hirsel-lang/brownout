@@ -1,0 +1,144 @@
+fn settle(take r: Result[drill.Drill, String]) {
+    match take r {
+        Ok(take d) => { if !d.pass { fail(drill.line(d)) } },
+        Error(take e) => fail(take e)
+    }
+}
+
+@test
+fn drive_straight(root: Dir) -> Result[(), ()] waits { settle(drill.drive_straight(root)); Ok(()) }
+
+@test
+fn self_right(root: Dir) -> Result[(), ()] waits { settle(drill.self_right(root)); Ok(()) }
+
+@test
+fn shove_dummy(root: Dir) -> Result[(), ()] waits { settle(drill.shove_dummy(root)); Ok(()) }
+
+@test
+fn spinner_hit(root: Dir) -> Result[(), ()] waits { settle(drill.spinner_hit(root)); Ok(()) }
+
+@test
+fn hostile_bots_are_contained(root: Dir) -> Result[(), ()] waits { settle(drill.containment(root)); Ok(()) }
+
+@test
+fn melee_stays_finite(root: Dir) -> Result[(), ()] waits { settle(drill.melee(root)); Ok(()) }
+
+fn accepts(code: String) {
+    let errors = lint.check(code)
+    if list.len(errors) > 0 { fail(string.from(errors[0])) }
+}
+
+fn refuses(code: String) {
+    if list.len(lint.check(code)) == 0 {
+        let mut why = string.from("expected ECU profile refusal for ")
+        string.push(mut why, code)
+        fail(take why)
+    }
+}
+
+@test
+fn premade_ecu_profiles(root: Dir) -> Result[(), ()] waits {
+    let mut checked: u64 = 0
+    for i in 0 .. roster.PREMADES {
+        let mut path = string.from("bots/")
+        string.push(mut path, roster.dir_name(i))
+        string.push(mut path, "/brain.hirsel")
+        if let Ok(take src) = std.file.read_string(root, path) {
+            let errors = lint.check(src)
+            if list.len(errors) > 0 {
+                string.push(mut path, ": ")
+                string.push(mut path, errors[0])
+                fail(take path)
+            }
+            checked += 1
+        }
+    }
+    if checked == 0 {
+        accepts("pub type Memory { inverted: u64 }\npub fn boot() -> Memory { Memory(inverted: 0) }\npub fn tick(pilot: botapi.abi.Pilot, s: botapi.abi.Sense, m: Memory) -> (botapi.abi.Cmd, Memory) {\n    let mut cmd = botapi.abi.idle()\n    let inverted = if s.upside_down { m.inverted + 1 } else { 0 }\n    cmd.fire[0] = float.ge(s.ready[0], 1.0) && (inverted > 10 || pilot.a)\n    cmd.left = pilot.throttle + pilot.steer\n    cmd.right = pilot.throttle - pilot.steer\n    (cmd, Memory(inverted: inverted))\n}\n")
+    }
+    Ok(())
+}
+
+@test
+fn ecu_checks_every_call_graph_component() -> Result[(), ()] {
+    refuses("fn f() { f() }")
+    refuses("fn main() {} fn a() { b() } fn b() { a() }")
+    refuses("fn a() { b() } fn b() { if true { c() } } fn c() { a() }")
+    accepts("fn top() { left(); right() } fn left() { leaf() } fn right() { leaf() } fn leaf() {}")
+    Ok(())
+}
+
+@test
+fn ecu_module_paths_and_record_fields() -> Result[(), ()] {
+    refuses("fn f() { sha256.blocks(0) }")
+    refuses("fn f() { std.file.read(0) }")
+    refuses("fn f() { host.mono_ns(0) }")
+    refuses("fn f() { list.with_capacity(100) }")
+    refuses("fn f() { other . modname . item() }")
+    refuses("fn f() { unknown.CONSTANT }")
+    refuses("fn f() { botapi.other.run() }")
+    refuses("fn f() { botapi.abi.other.run() }")
+    refuses("fn first(hidden: Point) {} fn second() { hidden.value }")
+    refuses("fn f() { if true { let hidden = 1 }; hidden.value }")
+    accepts("fn f(s: botapi.abi.Sense) { if true {} let x = s.radar[0]; x.bearing }")
+    accepts("fn f(m: Memory) { m.position.x }")
+    accepts("fn f(s: Sense) { let (point, n) = pair(s); point.x }")
+    accepts("fn f(s: Sense) { for at in s.radar { at.bearing } }")
+    refuses("fn f(s: Sense) { for at in s.radar {}; at.CONSTANT }")
+    accepts("fn f(s: Sense) { if let Some(at) = nearest(s) { at.bearing } }")
+    accepts("fn f(s: Sense) { match nearest(s) { Some(at) if at.ok => at.bearing, _ => 0.0 } }")
+    refuses("fn f(s: Sense) { match nearest(s) { Some(at) => at.bearing, None => at.CONSTANT } }")
+    Ok(())
+}
+
+@test
+fn ecu_excludes_effects_and_function_values() -> Result[(), ()] {
+    refuses("foreign fn f() {}")
+    refuses("resource type Lease { id: u64 }")
+    refuses("fn f() waits {}")
+    refuses("scoped type V { x: u64 }")
+    refuses("fn f() { let cb = fn(x: u64) -> u64 { x } }")
+    refuses("fn f() { let cb = own fn() {} }")
+    refuses("fn f() { let cb = f; cb() }")
+    Ok(())
+}
+
+@test
+fn ecu_tokenizes_comments_and_literals() -> Result[(), ()] {
+    accepts("fn waits_for() { // fn() resource std.file.read(0)\n let x = \"a \\\"quote\\\" // host.mono_ns() fn() }\" }")
+    accepts("fn f() { let x = br###\" // \" host.mono_ns() fn() \"### }")
+    refuses("fn f() { let x = \"//\"; host // comment\n .mono_ns(0) }")
+    refuses("fn f() { let x = br#\" \" hi \"#; f() }")
+    Ok(())
+}
+
+@test
+fn ecu_type_size_limits() -> Result[(), ()] {
+    accepts("type M { a: Inline[u64, 32] }")
+    refuses("type M { a: Inline[u64, 1024] }")
+    refuses("type M { a: Inline[u64, MAX] }")
+    refuses("fn f() { let a = [0u64; 1024] }")
+    accepts("fn f() { let a = [0u64; 32] }")
+    let mut record = string.from("type M {")
+    for i in 0u64 .. 32 {
+        string.push(mut record, "f")
+        string.push_u64(mut record, i)
+        string.push(mut record, ": u64,")
+    }
+    let mut small = string.from(record)
+    string.push(mut small, "}")
+    accepts(small)
+    string.push(mut record, "extra: u64 }")
+    refuses(record)
+    Ok(())
+}
+
+@test
+fn ecu_limits_source_bytes_before_lexing() -> Result[(), ()] {
+    let mut code = string.from("//")
+    for i in 0u64 .. 16383 { string.push(mut code, "é") }
+    accepts(code)
+    string.push(mut code, "!")
+    if list.len(lint.check(code)) == 0 { fail("ECU accepted a 32769-byte source") }
+    Ok(())
+}

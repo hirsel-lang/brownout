@@ -1,0 +1,42 @@
+// WEDGE: the beginner shover. No weapon: get the lip under them and keep pushing
+// until they are in the Smelter Moat. Backs off and re-charges when a shove stalls.
+
+pub type Memory { stalled: u64, backing: u64 }
+
+pub fn boot() -> Memory { Memory(stalled: 0, backing: 0) }
+
+pub fn tick(pilot: botapi.abi.Pilot, s: botapi.abi.Sense, m: Memory) -> (botapi.abi.Cmd, Memory) {
+    let mut cmd = botapi.abi.idle()
+    let mut next = m
+    let mut drive: f64 = 0.0
+    let mut turn: f64 = 0.0
+    if pilot.linked {
+        drive = pilot.throttle
+        turn = pilot.steer
+    } else if float.lt(s.rim_range, 6.0) && float.lt(float.abs(s.rim_bearing), 1.7) {
+        // The moat is ahead: swing away from it.
+        drive = 0.35
+        turn = if float.gt(s.rim_bearing, 0.0) { -1.0 } else { 1.0 }
+    } else if m.backing > 0 {
+        next.backing = m.backing - 1
+        drive = -0.9
+        turn = 0.4
+    } else if s.radar_n > 0 {
+        let t = s.radar[0]
+        turn = botapi.abi.clamp(t.bearing * 2.0, -1.0, 1.0)
+        drive = if float.lt(float.abs(t.bearing), 1.0) { 1.0 } else { 0.25 }
+        // Nose to nose and going nowhere: count it, then back out for a run-up.
+        let pinned = float.lt(t.range, 2.8) && float.lt(float.abs(s.speed), 0.5)
+        next.stalled = if pinned { m.stalled + 1 } else { 0 }
+        if next.stalled > 45 {
+            next.stalled = 0
+            next.backing = 24
+        }
+    } else {
+        turn = botapi.abi.clamp(s.pad_bearing * 1.5, -1.0, 1.0)
+        drive = if float.gt(s.pad_range, 9.0) { 0.7 } else { 0.3 }
+    }
+    cmd.left = botapi.abi.clamp(drive + turn, -1.0, 1.0)
+    cmd.right = botapi.abi.clamp(drive - turn, -1.0, 1.0)
+    (cmd, next)
+}

@@ -1,0 +1,373 @@
+// The checker runs on the host. Keep its own stack bounded by using explicit
+// stacks for both delimiter matching and call-graph traversal.
+const MAX_SOURCE: u64 = 32768
+
+fn letter(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'
+}
+
+fn digit(c: u8) -> bool { c >= b'0' && c <= b'9' }
+fn name_byte(c: u8) -> bool { letter(c) || digit(c) }
+
+fn identifier(s: String) -> bool {
+    string.byte_len(s) > 0 && letter(string.as_bytes(s)[0])
+}
+
+fn detail(why: String, token: String) -> String {
+    let mut s = string.from(why)
+    string.push(mut s, token)
+    s
+}
+
+// A literal occupies one opaque token. Raw strings close only with the
+// opening hash count, and a quote in an escaped string cannot end it.
+fn quoted(b: Bytes, quote: u64, raw: bool, hashes: u64) -> Result[u64, String] {
+    let mut i = quote + 1
+    while i < list.len(b) && b[i] != 10 && b[i] != 13 {
+        if !raw && b[i] == 92 {
+            i += 2
+        } else if b[i] == b[quote] {
+            i += 1
+            let mut seen: u64 = 0
+            while seen < hashes && i < list.len(b) && b[i] == 35 { seen += 1; i += 1 }
+            if seen == hashes { return Ok(i) }
+        } else { i += 1 }
+    }
+    Error(string.from("unterminated literal in ECU source"))
+}
+
+type Tokens { words: List[String], lines: List[u64], mate: List[u64], end: u64 }
+
+fn opens(s: String) -> bool { s == "(" || s == "[" || s == "{" }
+
+fn tokenize(src: String) -> Result[Tokens, String] {
+    let b = string.as_bytes(src)
+    let n = list.len(b)
+    let mut words: List[String] = list.new()
+    let mut lines: List[u64] = list.new()
+    // Padding lets the scanners look behind or ahead at either file boundary.
+    list.push(mut words, "")
+    list.push(mut lines, 0)
+    let mut line: u64 = 1
+    let mut i: u64 = 0
+    while i < n {
+        let c = b[i]
+        let start = i
+        i += 1
+        if c == 10 { line += 1; continue }
+        if c == 32 || c == 9 || c == 13 { continue }
+        if c == 47 && i < n && b[i] == 47 {
+            while i < n && b[i] != 10 && b[i] != 13 { i += 1 }
+            continue
+        }
+        if c == 39 && i < n && letter(b[i]) {
+            // A loop label has no closing apostrophe.
+            let mut j = i + 1
+            while j < n && name_byte(b[j]) { j += 1 }
+            if j == n || b[j] != 39 { i = j; list.push(mut words, "'label"); list.push(mut lines, line); continue }
+        }
+        if c == 34 || c == 39 {
+            i = quoted(b, start, false, 0)?
+            list.push(mut words, "<literal>")
+            list.push(mut lines, line)
+            continue
+        }
+        if name_byte(c) {
+            while i < n && name_byte(b[i]) { i += 1 }
+            let word = string.slice(src, start, i)
+            if word == "r" || word == "br" {
+                let mut j = i
+                while j < n && b[j] == 35 { j += 1 }
+                if j < n && b[j] == 34 {
+                    i = quoted(b, j, true, j - i)?
+                    list.push(mut words, "<literal>")
+                    list.push(mut lines, line)
+                    continue
+                }
+            }
+        } else if i < n && ((c == 46 && b[i] == 46) || (c == 61 && b[i] == 62)) {
+            i += 1
+        } else if c >= 128 {
+            return Error(string.from("non-ASCII token outside an ECU literal or comment"))
+        }
+        list.push(mut words, string.from(string.slice(src, start, i)))
+        list.push(mut lines, line)
+    }
+    let end = list.len(words)
+    for pad in 0u64 .. 5 { list.push(mut words, ""); list.push(mut lines, 0) }
+    let mut mate: List[u64] = list.new()
+    list.fill(mut mate, list.len(words), 0)
+    let mut stack: List[u64] = list.new()
+    for at in 1 .. end {
+        let w = words[at]
+        if opens(w) { list.push(mut stack, at) }
+        if w == ")" || w == "]" || w == "}" {
+            let Some(open) = list.pop(mut stack) else { return Error(string.from("unmatched closing delimiter")) }
+            if (w == ")" && words[open] != "(") || (w == "]" && words[open] != "[") || (w == "}" && words[open] != "{") {
+                return Error(string.from("mismatched ECU delimiters"))
+            }
+            mate[open] = at
+            mate[at] = open
+        }
+    }
+    if list.len(stack) > 0 { return Error(string.from("unclosed ECU delimiter")) }
+    Ok(Tokens(words: take words, lines: take lines, mate: take mate, end: end))
+}
+
+type Function { name: String, params: u64, body: u64, calls: List[u64] }
+type Program { functions: List[Function], ids: Map[String, u64] }
+
+fn declarations(t: Tokens) -> Result[Program, String] {
+    let mut p = Program(functions: list.new(), ids: map.new())
+    for i in 1 .. t.end {
+        let w = t.words[i]
+        if w == "foreign" || w == "waits" || w == "scoped" || w == "resource" {
+            return Error(detail("forbidden ECU keyword: ", w))
+        }
+        if w != "fn" { continue }
+        if t.words[i - 1] == "own" || !identifier(t.words[i + 1]) {
+            return Error(string.from("function values and closures are outside the ECU profile"))
+        }
+        let name = t.words[i + 1]
+        let mut params = i + 2
+        if t.words[params] == "[" { params = t.mate[params] + 1 }
+        if t.words[params] != "(" { return Error(detail("expected parameters for ", name)) }
+        let mut body = t.mate[params] + 1
+        while body < t.end && t.words[body] != "{" && t.words[body] != "fn" { body += 1 }
+        if t.words[body] != "{" { return Error(detail("expected body for ", name)) }
+        if map.contains(p.ids, name) { return Error(detail("duplicate ECU function: ", name)) }
+        map.insert(mut p.ids, string.from(name), list.len(p.functions))
+        list.push(mut p.functions, Function(name: string.from(name), params: params, body: body, calls: list.new()))
+    }
+    Ok(take p)
+}
+
+fn safe_module(s: String) -> bool {
+    s == "abi" || s == "float" || s == "int" || s == "option" || s == "result"
+        || s == "order" || s == "bool" || s == "char"
+}
+
+type Binding { name: String, first: u64, until: u64 }
+
+fn local(bindings: List[Binding], name: String, at: u64) -> bool {
+    for b in bindings { if b.first <= at && at < b.until && b.name == name { return true } }
+    false
+}
+
+fn bind_pattern(t: Tokens, from: u64, stop: u64, first: u64, until: u64, mut bindings: List[Binding]) {
+    for i in from .. stop {
+        let name = t.words[i]
+        if identifier(name) && name != "take" && name != "mut" && name != "view" && name != "_"
+            && t.words[i + 1] != ":" && t.words[i + 1] != "(" && t.words[i + 1] != "."
+            && t.words[i - 1] != "." {
+            list.push(mut bindings, Binding(name: string.from(name), first: first, until: until))
+        }
+    }
+}
+
+fn bind_local(t: Tokens, i: u64, scope_end: u64, mut bindings: List[Binding]) {
+    let mut start = i + 1
+    if t.words[start] == "mut" || t.words[start] == "take" { start += 1 }
+    let mut stop = start + 1
+    if t.words[start] == "(" { stop = t.mate[start] + 1 }
+    else if identifier(t.words[start]) && t.words[stop] == "(" { stop = t.mate[stop] + 1 }
+    let mut first = stop
+    let mut until = scope_end
+    if t.words[i] == "for" || t.words[i - 1] == "if" || t.words[i - 1] == "while" {
+        while first < scope_end && t.words[first] != "{" {
+            if opens(t.words[first]) { first = t.mate[first] }
+            first += 1
+        }
+        if first >= scope_end { return }
+        until = t.mate[first]
+    }
+    // A simple annotated let has its colon immediately after the name.
+    if stop == start + 1 && identifier(t.words[start]) {
+        list.push(mut bindings, Binding(name: string.from(t.words[start]), first: first, until: until))
+    } else { bind_pattern(t, start, stop, first, until, mut bindings) }
+}
+
+// Match bindings are visible in their own guard and arm expression. Skip
+// nested delimiters when finding arm separators so inner matches are independent.
+fn bind_match(t: Tokens, start: u64, scope_end: u64, mut bindings: List[Binding]) {
+    let mut open = start + 1
+    while open < scope_end && t.words[open] != "{" {
+        if opens(t.words[open]) { open = t.mate[open] }
+        open += 1
+    }
+    if open >= scope_end { return }
+    let close = t.mate[open]
+    let mut arm = open + 1
+    while arm < close {
+        let mut sep = arm
+        while sep < close && t.words[sep] != "if" && t.words[sep] != "=>" {
+            if opens(t.words[sep]) { sep = t.mate[sep] }
+            sep += 1
+        }
+        let mut end = sep
+        while end < close && t.words[end] != "," {
+            if opens(t.words[end]) { end = t.mate[end] }
+            end += 1
+        }
+        bind_pattern(t, arm, sep, sep, end, mut bindings)
+        arm = end + 1
+    }
+}
+
+fn path_allowed(t: Tokens, i: u64, bindings: List[Binding]) -> bool {
+    let name = t.words[i]
+    let mut last = i + 2
+    while t.words[last + 1] == "." && identifier(t.words[last + 2]) { last += 2 }
+    if name == "botapi" { return last == i + 4 && t.words[i + 2] == "abi" }
+    if safe_module(name) { return last == i + 2 }
+    // Hirsel has no methods. A dotted call on the same line needs an allowed module,
+    // even when an identically named binding occurred earlier in the source.
+    let same_line_call = t.words[last + 1] == "(" && t.lines[last + 1] == t.lines[last]
+    !same_line_call && local(bindings, name, i)
+}
+
+fn small_count(s: String) -> bool {
+    match (int.parse(s): Result[u64, ParseError]) { Ok(n) => n <= 32, Error(_) => false }
+}
+
+// Count only top-level items: commas inside a field type or array element
+// belong to that nested group. An inferred repeat array uses its literal count.
+fn items_fit(t: Tokens, open: u64) -> bool {
+    let close = t.mate[open]
+    let mut i = open + 1
+    let mut items: u64 = 0
+    while i < close {
+        items += 1
+        if items > 32 { return false }
+        while i < close && t.words[i] != "," {
+            if t.words[open] == "[" && t.words[i] == ";" {
+                return i + 2 == close && small_count(t.words[i + 1])
+            }
+            if opens(t.words[i]) { i = t.mate[i] }
+            i += 1
+        }
+        i += 1
+    }
+    true
+}
+
+fn type_fits(t: Tokens, start: u64) -> bool {
+    let mut i = start + 2
+    if t.words[i] == "[" { i = t.mate[i] + 1 }
+    if t.words[i] == ":" {
+        i += 1
+        while identifier(t.words[i]) || t.words[i] == "+" { i += 1 }
+    }
+    if t.words[i] == "{" { return items_fit(t, i) }
+    if t.words[i] == "=" {
+        i += 1
+        loop {
+            if t.words[i] == "|" { i += 1 }
+            if !identifier(t.words[i]) { break }
+            i += 1
+            if t.words[i] == "(" {
+                if !items_fit(t, i) { return false }
+                i = t.mate[i] + 1
+            }
+            if t.words[i] != "|" { break }
+        }
+    }
+    true
+}
+
+fn scan(t: Tokens, mut p: Program) -> Result[(), String] {
+    let mut next_fn: u64 = 0
+    let mut scopes: List[u64] = list.new()
+    list.push(mut scopes, t.end)
+    let mut bindings: List[Binding] = list.new()
+    for i in 1 .. t.end {
+        let w = t.words[i]
+        if next_fn < list.len(p.functions) && i == p.functions[next_fn].params {
+            next_fn += 1
+            list.clear(mut bindings)
+            let f = p.functions[next_fn - 1]
+            for j in i + 1 .. t.mate[i] {
+                if identifier(t.words[j]) && t.words[j + 1] == ":" {
+                    list.push(mut bindings, Binding(name: string.from(t.words[j]), first: f.body, until: t.mate[f.body]))
+                }
+            }
+        }
+        if w == "{" { list.push(mut scopes, t.mate[i]) }
+        if w == "}" {
+            let _ = list.pop(mut scopes)
+            while list.len(bindings) > 0 && bindings[list.len(bindings) - 1].until <= i {
+                let _ = list.pop(mut bindings)
+            }
+        }
+        if w == "let" || w == "for" {
+            bind_local(t, i, scopes[list.len(scopes) - 1], mut bindings)
+        }
+        if w == "match" { bind_match(t, i, scopes[list.len(scopes) - 1], mut bindings) }
+        if w == "type" && !type_fits(t, i) { return Error(detail("type exceeds 32 fields: ", t.words[i + 1])) }
+        if w == "[" && !items_fit(t, i) { return Error(string.from("inline array exceeds 32 elements or has a nonliteral count")) }
+        if w == "Inline" && t.words[i + 1] == "[" {
+            let close = t.mate[i + 1]
+            if close < i + 5 || t.words[close - 2] != "," || !small_count(t.words[close - 1]) {
+                return Error(string.from("Inline requires a literal count of at most 32"))
+            }
+        }
+        if t.words[i - 1] == "." || !identifier(w) { continue }
+        if t.words[i + 1] == "." && identifier(t.words[i + 2]) && !path_allowed(t, i, bindings) {
+            return Error(detail("module outside ECU allowlist: ", w))
+        }
+        if t.words[i - 1] == "fn" || t.words[i + 1] == ":" { continue }
+        if let Some(callee) = option.copied(map.get(p.ids, w)) {
+            if t.words[i + 1] != "(" { return Error(detail("ECU function used as a value: ", w)) }
+            if next_fn > 0 {
+                let active = next_fn - 1
+                if i > p.functions[active].body && i < t.mate[p.functions[active].body] {
+                    list.push(mut p.functions[active].calls, callee)
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+type Visit { id: u64, edge: u64 }
+
+fn acyclic(p: Program) -> Result[(), String] {
+    let mut state: List[u8] = list.new()
+    list.fill(mut state, list.len(p.functions), 0)
+    let mut stack: List[Visit] = list.new()
+    for root in 0 .. list.len(p.functions) {
+        if state[root] != 0 { continue }
+        list.push(mut stack, Visit(id: root, edge: 0))
+        state[root] = 1
+        while list.len(stack) > 0 {
+            let top = list.len(stack) - 1
+            let visit = stack[top]
+            let calls = view p.functions[visit.id].calls
+            if visit.edge == list.len(calls) {
+                state[visit.id] = 2
+                let _ = list.pop(mut stack)
+                continue
+            }
+            let to = calls[visit.edge]
+            stack[top].edge += 1
+            if state[to] == 1 { return Error(detail("recursive call to ", p.functions[to].name)) }
+            if state[to] == 0 { state[to] = 1; list.push(mut stack, Visit(id: to, edge: 0)) }
+        }
+    }
+    Ok(())
+}
+
+fn inspect_source(src: String) -> Result[(), String] {
+    if string.byte_len(src) > MAX_SOURCE { return Error(string.from("ECU source exceeds 32768 bytes")) }
+    let t = tokenize(src)?
+    let mut p = declarations(t)?
+    scan(t, mut p)?
+    acyclic(p)
+}
+
+/// Returns the first profile violation. Hirsel checks syntax and types at build time.
+pub fn check(src: String) -> List[String] {
+    let mut errors: List[String] = list.new()
+    if let Error(take why) = inspect_source(src) { list.push(mut errors, take why) }
+    errors
+}

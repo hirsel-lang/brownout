@@ -1,0 +1,12 @@
+// Hostile sample: asks for 8 GiB. `bound bytes` refuses it with Capacity. The
+// static profile would turn this bot away at the door for touching `list`; it is
+// linked here to prove the runtime fence holds without that check.
+
+pub type Memory { n: u64 }
+
+pub fn boot() -> Memory { Memory(n: 0) }
+
+pub fn tick(pilot: botapi.abi.Pilot, s: botapi.abi.Sense, m: Memory) -> (botapi.abi.Cmd, Memory) {
+    let xs: List[u64] = list.with_capacity(1073741824)
+    (botapi.abi.idle(), Memory(n: list.len(xs)))
+}

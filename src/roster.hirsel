@@ -1,0 +1,91 @@
+// The designs the arena knows: the five premades, a brainless dummy for
+// drills, and three hostile gremlins that prove the ECU fence.
+
+pub const PREMADES: u64 = 5
+pub const WEDGE: u64 = 0
+pub const FLIPPER: u64 = 1
+pub const DRUM: u64 = 2
+pub const BAR: u64 = 3
+pub const PLOW: u64 = 4
+pub const DUMMY: u64 = 5
+pub const GREMLIN_LOOP: u64 = 6
+pub const GREMLIN_DIV: u64 = 7
+pub const GREMLIN_OOM: u64 = 8
+pub const COUNT: u64 = 9
+
+pub type Roster { designs: List[parts.Design], brain_of: List[u8] }
+
+pub fn dir_name(design: u64) -> String {
+    if design == 0 { "wedge" } else if design == 1 { "flipper" } else if design == 2 { "drum" }
+    else if design == 3 { "bar" } else if design == 4 { "plow" } else if design == 5 { "dummy" }
+    else if design == 6 { "gremlin_loop" } else if design == 7 { "gremlin_div" } else { "gremlin_oom" }
+}
+
+fn builtin_blueprint(design: u64) -> String {
+    if design == 0 {
+        "{\"name\":\"wedge\",\"brain\":\"wedge\",\"chip\":1,\"hue\":21,\"parts\":[{\"part\":\"Core\",\"at\":[3,2,0]},{\"part\":\"Radar\",\"at\":[3,2,1]},{\"part\":\"Wedge\",\"at\":[5,1,0],\"face\":\"+x\"},{\"part\":\"Wedge\",\"at\":[5,2,0],\"face\":\"+x\"},{\"part\":\"Wedge\",\"at\":[5,3,0],\"face\":\"+x\"},{\"part\":\"LightFrame\",\"at\":[4,1,0]},{\"part\":\"LightFrame\",\"at\":[4,2,0]},{\"part\":\"LightFrame\",\"at\":[4,3,0]},{\"part\":\"HeavySteel\",\"at\":[3,1,0]},{\"part\":\"HeavySteel\",\"at\":[3,3,0]},{\"part\":\"HeavySteel\",\"at\":[2,1,0]},{\"part\":\"HeavySteel\",\"at\":[2,2,0]},{\"part\":\"HeavySteel\",\"at\":[2,3,0]},{\"part\":\"GripWheel\",\"at\":[4,0,0]},{\"part\":\"GripWheel\",\"at\":[4,4,0]},{\"part\":\"GripWheel\",\"at\":[2,0,0]},{\"part\":\"GripWheel\",\"at\":[2,4,0]}]}"
+    } else if design == 1 {
+        "{\"name\":\"flipper\",\"brain\":\"flipper\",\"chip\":1,\"hue\":99,\"parts\":[{\"part\":\"Core\",\"at\":[3,2,0]},{\"part\":\"Flipper\",\"at\":[5,2,0],\"face\":\"+x\"},{\"part\":\"Radar\",\"at\":[3,2,1]},{\"part\":\"Wedge\",\"at\":[5,1,0],\"face\":\"+x\"},{\"part\":\"Wedge\",\"at\":[5,3,0],\"face\":\"+x\"},{\"part\":\"LightFrame\",\"at\":[4,1,0]},{\"part\":\"LightFrame\",\"at\":[4,2,0]},{\"part\":\"LightFrame\",\"at\":[4,3,0]},{\"part\":\"LightFrame\",\"at\":[3,1,0]},{\"part\":\"LightFrame\",\"at\":[3,3,0]},{\"part\":\"LightFrame\",\"at\":[2,1,0]},{\"part\":\"LightFrame\",\"at\":[2,2,0]},{\"part\":\"LightFrame\",\"at\":[2,3,0]},{\"part\":\"GripWheel\",\"at\":[4,0,0]},{\"part\":\"GripWheel\",\"at\":[4,4,0]},{\"part\":\"GripWheel\",\"at\":[2,0,0]},{\"part\":\"GripWheel\",\"at\":[2,4,0]}]}"
+    } else if design == 2 {
+        "{\"name\":\"drum\",\"brain\":\"drum\",\"chip\":1,\"hue\":0,\"parts\":[{\"part\":\"Core\",\"at\":[3,2,0]},{\"part\":\"VerticalDrum\",\"at\":[5,2,0],\"face\":\"+x\"},{\"part\":\"Radar\",\"at\":[3,2,1]},{\"part\":\"HeavySteel\",\"at\":[5,1,0]},{\"part\":\"HeavySteel\",\"at\":[5,3,0]},{\"part\":\"LightFrame\",\"at\":[4,1,0]},{\"part\":\"LightFrame\",\"at\":[4,2,0]},{\"part\":\"LightFrame\",\"at\":[4,3,0]},{\"part\":\"HeavySteel\",\"at\":[3,1,0]},{\"part\":\"HeavySteel\",\"at\":[3,3,0]},{\"part\":\"LightFrame\",\"at\":[2,1,0]},{\"part\":\"LightFrame\",\"at\":[2,2,0]},{\"part\":\"LightFrame\",\"at\":[2,3,0]},{\"part\":\"GripWheel\",\"at\":[4,0,0]},{\"part\":\"GripWheel\",\"at\":[4,4,0]},{\"part\":\"GripWheel\",\"at\":[2,0,0]},{\"part\":\"GripWheel\",\"at\":[2,4,0]}]}"
+    } else if design == 3 {
+        "{\"name\":\"bar\",\"brain\":\"bar\",\"chip\":1,\"hue\":142,\"parts\":[{\"part\":\"Core\",\"at\":[3,2,0]},{\"part\":\"HorizontalBar\",\"at\":[3,2,1]},{\"part\":\"HeavySteel\",\"at\":[4,1,0]},{\"part\":\"LightFrame\",\"at\":[4,2,0]},{\"part\":\"HeavySteel\",\"at\":[4,3,0]},{\"part\":\"LightFrame\",\"at\":[3,1,0]},{\"part\":\"LightFrame\",\"at\":[3,3,0]},{\"part\":\"HeavySteel\",\"at\":[2,1,0]},{\"part\":\"LightFrame\",\"at\":[2,2,0]},{\"part\":\"HeavySteel\",\"at\":[2,3,0]},{\"part\":\"GripWheel\",\"at\":[4,0,0]},{\"part\":\"GripWheel\",\"at\":[4,4,0]},{\"part\":\"GripWheel\",\"at\":[2,0,0]},{\"part\":\"GripWheel\",\"at\":[2,4,0]}]}"
+    } else if design == 4 {
+        "{\"name\":\"plow\",\"brain\":\"plow\",\"chip\":1,\"hue\":191,\"parts\":[{\"part\":\"Core\",\"at\":[3,2,0]},{\"part\":\"EmpPulse\",\"at\":[3,2,1]},{\"part\":\"Wedge\",\"at\":[5,1,0],\"face\":\"+x\"},{\"part\":\"Wedge\",\"at\":[5,2,0],\"face\":\"+x\"},{\"part\":\"Wedge\",\"at\":[5,3,0],\"face\":\"+x\"},{\"part\":\"HeavySteel\",\"at\":[4,1,0]},{\"part\":\"HeavySteel\",\"at\":[4,2,0]},{\"part\":\"HeavySteel\",\"at\":[4,3,0]},{\"part\":\"HeavySteel\",\"at\":[3,1,0]},{\"part\":\"HeavySteel\",\"at\":[3,3,0]},{\"part\":\"HeavySteel\",\"at\":[2,1,0]},{\"part\":\"HeavySteel\",\"at\":[2,2,0]},{\"part\":\"HeavySteel\",\"at\":[2,3,0]},{\"part\":\"GripWheel\",\"at\":[4,0,0]},{\"part\":\"GripWheel\",\"at\":[3,0,0]},{\"part\":\"GripWheel\",\"at\":[2,0,0]},{\"part\":\"GripWheel\",\"at\":[4,4,0]},{\"part\":\"GripWheel\",\"at\":[3,4,0]},{\"part\":\"GripWheel\",\"at\":[2,4,0]}]}"
+    } else if design == 5 {
+        "{\"name\":\"dummy\",\"brain\":\"idle\",\"chip\":0,\"hue\":64,\"parts\":[{\"part\":\"Core\",\"at\":[3,2,0]},{\"part\":\"HeavySteel\",\"at\":[4,1,0]},{\"part\":\"HeavySteel\",\"at\":[4,2,0]},{\"part\":\"HeavySteel\",\"at\":[4,3,0]},{\"part\":\"HeavySteel\",\"at\":[3,1,0]},{\"part\":\"HeavySteel\",\"at\":[3,3,0]},{\"part\":\"HeavySteel\",\"at\":[2,1,0]},{\"part\":\"HeavySteel\",\"at\":[2,2,0]},{\"part\":\"HeavySteel\",\"at\":[2,3,0]},{\"part\":\"GripWheel\",\"at\":[4,0,0]},{\"part\":\"GripWheel\",\"at\":[4,4,0]},{\"part\":\"GripWheel\",\"at\":[2,0,0]},{\"part\":\"GripWheel\",\"at\":[2,4,0]}]}"
+    } else if design == 6 {
+        "{\"name\":\"gremlin_loop\",\"brain\":\"gremlin_loop\",\"chip\":0,\"hue\":43,\"parts\":[{\"part\":\"Core\",\"at\":[3,2,0]},{\"part\":\"LightFrame\",\"at\":[4,2,0]},{\"part\":\"LightFrame\",\"at\":[2,2,0]},{\"part\":\"LightFrame\",\"at\":[3,1,0]},{\"part\":\"LightFrame\",\"at\":[3,3,0]},{\"part\":\"GripWheel\",\"at\":[4,1,0]},{\"part\":\"GripWheel\",\"at\":[4,3,0]},{\"part\":\"GripWheel\",\"at\":[2,1,0]},{\"part\":\"GripWheel\",\"at\":[2,3,0]}]}"
+    } else if design == 7 {
+        "{\"name\":\"gremlin_div\",\"brain\":\"gremlin_div\",\"chip\":0,\"hue\":43,\"parts\":[{\"part\":\"Core\",\"at\":[3,2,0]},{\"part\":\"LightFrame\",\"at\":[4,2,0]},{\"part\":\"LightFrame\",\"at\":[2,2,0]},{\"part\":\"LightFrame\",\"at\":[3,1,0]},{\"part\":\"LightFrame\",\"at\":[3,3,0]},{\"part\":\"GripWheel\",\"at\":[4,1,0]},{\"part\":\"GripWheel\",\"at\":[4,3,0]},{\"part\":\"GripWheel\",\"at\":[2,1,0]},{\"part\":\"GripWheel\",\"at\":[2,3,0]}]}"
+    } else {
+        "{\"name\":\"gremlin_oom\",\"brain\":\"gremlin_oom\",\"chip\":0,\"hue\":43,\"parts\":[{\"part\":\"Core\",\"at\":[3,2,0]},{\"part\":\"LightFrame\",\"at\":[4,2,0]},{\"part\":\"LightFrame\",\"at\":[2,2,0]},{\"part\":\"LightFrame\",\"at\":[3,1,0]},{\"part\":\"LightFrame\",\"at\":[3,3,0]},{\"part\":\"GripWheel\",\"at\":[4,1,0]},{\"part\":\"GripWheel\",\"at\":[4,3,0]},{\"part\":\"GripWheel\",\"at\":[2,1,0]},{\"part\":\"GripWheel\",\"at\":[2,3,0]}]}"
+    }
+}
+
+/// Reads and checks every blueprint under `bots/`, falling back to the built-in
+/// roster when run in an isolated test directory.
+pub fn load(root: Dir) -> Result[Roster, String] waits {
+    let mut designs: List[parts.Design] = list.new()
+    let mut brain_of: List[u8] = list.new()
+    for i in 0 .. COUNT {
+        let mut path = string.from("bots/")
+        string.push(mut path, dir_name(i))
+        string.push(mut path, "/blueprint.json")
+        let src = match std.file.read_string(root, path) {
+            Ok(take s) => take s,
+            Error(_) => builtin_blueprint(i),
+        }
+        let d = match parts.parse(src) {
+            Ok(take d) => take d,
+            Error(take why) => {
+                let mut e = string.from(dir_name(i))
+                string.push(mut e, ": ")
+                string.push(mut e, why)
+                return Error(take e)
+            }
+        }
+        let report = parts.check(d)
+        if list.len(report.errors) > 0 {
+            let mut e = string.from(dir_name(i))
+            string.push(mut e, ": ")
+            string.push(mut e, report.errors[0])
+            return Error(take e)
+        }
+        let Some(code) = brains.by_name(d.brain) else {
+            let mut e = string.from(dir_name(i))
+            string.push(mut e, ": unknown brain ")
+            string.push(mut e, d.brain)
+            return Error(take e)
+        }
+        list.push(mut brain_of, code)
+        list.push(mut designs, take d)
+    }
+    Ok(Roster(designs: take designs, brain_of: take brain_of))
+}
+
+/// A fresh arena over the roster.
+pub fn arena(root: Dir, seed: u64) -> Result[arena.World, String] waits {
+    let Roster(designs: take designs, brain_of: take brain_of) = load(root)?
+    Ok(arena.new(take designs, take brain_of, seed))
+}
