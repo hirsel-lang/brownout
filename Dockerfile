@@ -4,8 +4,7 @@
 #
 # Default build downloads the pinned Hirsel release (Linux x86_64) and verifies SHA-256.
 # To build with a local Hirsel toolchain instead:
-#   docker build --build-context hirsel-toolchain=$HOME/.hirsel/current -t brownout .
-#   flyctl deploy --build-context hirsel-toolchain=$HOME/.hirsel/current
+#   DOCKER_BUILDKIT=1 docker build --build-context hirsel-toolchain=$HOME/.hirsel/current -t brownout .
 
 ARG HIRSEL_VERSION=0.3.3-pre
 

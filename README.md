@@ -66,7 +66,10 @@ The server links the roster at build time. The local `check` command validates a
 The Dockerfile builds the server, then packages the native executable, bots and static web client. Fly serves the arena on internal port 8080.
 
 ```sh
-flyctl deploy
-# Or with a local Hirsel toolchain directory:
-flyctl deploy --build-context hirsel-toolchain="$HOME/.hirsel/current"
+flyctl deploy --ha=false
+# Or build locally with a local Hirsel toolchain directory:
+DOCKER_BUILDKIT=1 docker build --build-context hirsel-toolchain="$HOME/.hirsel/current" \
+  -t registry.fly.io/hirsel-brownout:latest .
+flyctl auth docker && docker push registry.fly.io/hirsel-brownout:latest
+flyctl deploy --image registry.fly.io/hirsel-brownout:latest --ha=false
 ```
