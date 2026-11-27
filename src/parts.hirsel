@@ -16,7 +16,8 @@ pub const EMP: u8 = 7
 pub const DRUM: u8 = 8
 pub const BAR: u8 = 9
 pub const RADAR: u8 = 10
-pub const KINDS: u64 = 11
+pub const AXE: u8 = 11
+pub const KINDS: u64 = 12
 
 pub const GX: u64 = 7
 pub const GY: u64 = 5
@@ -37,10 +38,10 @@ pub const BUDGET: u64 = 100
 pub const RIDE: f64 = 0.2
 pub const SKIRT: f64 = 0.16
 
-const COST: Inline[u64, 11] = [0, 2, 3, 4, 4, 14, 18, 20, 24, 26, 6]
-const MASS: Inline[f64, 11] = [24.0, 6.0, 11.0, 22.0, 5.0, 12.0, 14.0, 10.0, 20.0, 18.0, 3.0]
-const HP: Inline[f64, 11] = [220.0, 45.0, 90.0, 150.0, 40.0, 60.0, 65.0, 40.0, 95.0, 80.0, 20.0]
-const GLYPH: Inline[u8, 11] = [67, 76, 94, 72, 111, 82, 70, 69, 68, 66, 65]
+const COST: Inline[u64, 12] = [0, 2, 3, 4, 4, 14, 18, 20, 24, 26, 6, 18]
+const MASS: Inline[f64, 12] = [24.0, 6.0, 11.0, 22.0, 5.0, 12.0, 14.0, 10.0, 20.0, 18.0, 3.0, 15.0]
+const HP: Inline[f64, 12] = [220.0, 45.0, 90.0, 150.0, 40.0, 60.0, 65.0, 40.0, 95.0, 80.0, 20.0, 75.0]
+const GLYPH: Inline[u8, 12] = [67, 76, 94, 72, 111, 82, 70, 69, 68, 66, 65, 88]
 
 const CHIP_STEPS: Inline[u64, 3] = [500, 2000, 8000]
 const CHIP_BYTES: Inline[u64, 3] = [4096, 16384, 65536]
@@ -61,7 +62,7 @@ pub fn kind_name(kind: u8) -> String {
     if kind == CORE { "Core" } else if kind == LIGHT { "LightFrame" } else if kind == WEDGE { "Wedge" }
     else if kind == HEAVY { "HeavySteel" } else if kind == WHEEL { "GripWheel" } else if kind == RAM { "Ram" }
     else if kind == FLIPPER { "Flipper" } else if kind == EMP { "EmpPulse" } else if kind == DRUM { "VerticalDrum" }
-    else if kind == BAR { "HorizontalBar" } else { "Radar" }
+    else if kind == BAR { "HorizontalBar" } else if kind == AXE { "Axe" } else { "Radar" }
 }
 
 fn kind_of(name: String) -> Option[u8] {
@@ -505,7 +506,7 @@ pub fn ascii(d: Design) -> String {
         }
     }
     string.push(mut s, "    C Core  L LightFrame  H HeavySteel  ^ < v > Wedge (points downhill)  o GripWheel\n")
-    string.push(mut s, "    R Ram  F Flipper  E EmpPulse  D VerticalDrum  B HorizontalBar  A Radar\n")
+    string.push(mut s, "    R Ram  F Flipper  E EmpPulse  D VerticalDrum  B HorizontalBar  A Radar  X Axe\n")
     s
 }
 

@@ -53,8 +53,8 @@ pub const WITHDRAWN: u8 = 4
 const G: f64 = 9.81
 const SAG: f64 = 0.08
 const MAX_SPEED: f64 = 9.0
-const GRIP: f64 = 1.15
-const SIDE_GRIP: f64 = 0.85
+const GRIP: f64 = 1.95
+const SIDE_GRIP: f64 = 2.4
 const SCRAPE: f64 = 0.45
 const TURTLE_TICKS: u32 = 420
 const TANGLE_TICKS: u32 = 180
@@ -65,15 +65,19 @@ const ZAP_TICKS: u32 = 240
 
 const DRUM_MAX: f64 = 260.0
 const DRUM_INERTIA: f64 = 1.6
-const DRUM_REACH: f64 = 0.44
+const DRUM_REACH: f64 = 0.52
 const BAR_MAX: f64 = 180.0
 const BAR_INERTIA: f64 = 8.0
-const BAR_REACH: f64 = 1.15
+const BAR_REACH: f64 = 1.35
 const BITE: f64 = 0.65
 const FLIP_TICKS: u32 = 10
-const FLIP_SPEED: f64 = 9.0
+const FLIP_SPEED: f64 = 11.5
 const FLIP_COOL: u32 = 90
-const FLIP_BUDGET: f64 = 1400.0
+const FLIP_BUDGET: f64 = 1800.0
+const FLIP_SAMPLES: u64 = 5
+const AXE_TICKS: u32 = 14
+const AXE_COOL: u32 = 45
+const AXE_REACH: f64 = 1.55
 const RAM_TICKS: u32 = 5
 const RAM_SPEED: f64 = 12.0
 const RAM_COOL: u32 = 75
@@ -105,6 +109,7 @@ pub type Bot {
     inv_i: vec.V3,
     com: vec.V3,
     radius: f64,
+    attack_radius: f64,
     prox: Inline[parts.Proxy, 8],
     nprox: u64,
     wheels: Inline[parts.Wheel, 6],
@@ -254,7 +259,7 @@ fn blank_bot() -> Bot {
     Bot(
         live: false, serial: 0, design: 0, brain: 0, chip: 0, client: 0, auto: true,
         p: vec.zero(), q: vec.qid(), v: vec.zero(), w: vec.zero(), m: vec.basis(vec.qid()),
-        mass: 1.0, inv_mass: 1.0, inv_i: vec.v3(1.0, 1.0, 1.0), com: vec.zero(), radius: 1.0,
+        mass: 1.0, inv_mass: 1.0, inv_i: vec.v3(1.0, 1.0, 1.0), com: vec.zero(), radius: 1.0, attack_radius: 1.0,
         prox: [parts.Proxy(c: vec.zero(), h: vec.zero(), wedge: 0); 8], nprox: 0,
         wheels: [parts.Wheel(at: vec.zero(), part: 0, side: 0.0); 6], nwheels: 0,
         spring: 0.0, damp: 0.0, share: 1.0,
@@ -278,6 +283,7 @@ fn refit(mut b: Bot, design: List[parts.Part], lay: parts.Layout, first: bool) {
     b.inv_mass = 1.0 / lay.mass
     b.inv_i = vec.v3(1.0 / (lay.inertia.x * 1.5), 1.0 / (lay.inertia.y * 1.5), 1.0 / (lay.inertia.z * 1.5))
     b.radius = lay.radius
+    b.attack_radius = lay.radius
     b.nprox = lay.nprox
     for k in 0 .. lay.nprox {
         b.prox[k] = parts.Proxy(c: vec.sub(lay.prox[k].c, lay.com), h: lay.prox[k].h, wedge: lay.prox[k].wedge)
@@ -290,7 +296,14 @@ fn refit(mut b: Bot, design: List[parts.Part], lay: parts.Layout, first: bool) {
     for k in 0 .. b.ndev {
         let pi: u64 = int.widen(b.devs[k].part)
         b.devs[k].at = vec.sub(parts.cell_pos(design[pi]), lay.com)
-        if b.devs[k].kind == parts.RADAR && parts.alive(b.mask, pi) { b.radar = true }
+        if !parts.alive(b.mask, pi) { continue }
+        let kind = b.devs[k].kind
+        if kind == parts.RADAR { b.radar = true; continue }
+        // Maximum distance from the mount to the weapon's outer contact sample.
+        let reach = if kind == parts.AXE { AXE_REACH + 0.18 } else if kind == parts.BAR { BAR_REACH }
+            else if kind == parts.DRUM { 0.60 + DRUM_REACH } else if kind == parts.FLIPPER { 2.1 }
+            else if kind == parts.RAM { 1.44 } else { 0.0 }
+        b.attack_radius = vec.max(b.attack_radius, vec.len(b.devs[k].at) + reach)
     }
 }
 
@@ -836,6 +849,13 @@ fn roll(mut b: Bot, moat_r: f64, table: Hazard, hazards_on: bool) {
     if float.lt(b.m.z.z, 0.2) { return }
     let left: f64 = if b.stall > 0 { 0.0 } else { b.cmd.left }
     let right: f64 = if b.stall > 0 { 0.0 } else { b.cmd.right }
+    // A skid-steer turn requires the front and rear tires to scrub in opposite
+    // directions. Allow the commanded yaw while gripping against body sideslip.
+    let drive_grip: f64 = if float.lt(float.abs(left) + float.abs(right), 0.02) { 2.55 } else { GRIP }
+    let want_yaw = (right - left) * 2.4
+    let rolling_yaw = vec.clamp(vec.dot(b.w, b.m.z), vec.min(0.0, want_yaw), vec.max(0.0, want_yaw))
+    let mut linear = vec.zero()
+    let mut angular = vec.zero()
     for k in 0 .. b.nwheels {
         let wh = b.wheels[k]
         let tip = vec.madd(vec.out(b.m, wh.at), b.m.z, -(parts.RIDE + SAG))
@@ -853,20 +873,28 @@ fn roll(mut b: Bot, moat_r: f64, table: Hazard, hazards_on: bool) {
         let force = vec.clamp(b.spring * squeeze - b.damp * vn, 0.0, b.spring * 0.4)
         let jn = force * DT
         if float.le(jn, 0.0) { continue }
-        punch(mut b, vec.scale(n, jn), r)
+        let suspension = vec.scale(n, jn)
         b.wheels_down += 1
         // Traction acts partway up toward the centre of mass, which keeps the
         // body from pitching onto its nose under drive.
-        let rt = vec.madd(r, b.m.z, -0.7 * vec.dot(r, b.m.z))
+        let rt = vec.madd(r, b.m.z, -0.9 * vec.dot(r, b.m.z))
         let fwd = vec.norm_or(vec.madd(b.m.x, n, -vec.dot(b.m.x, n)), b.m.x)
         let side = vec.cross(n, fwd)
         let throttle = if float.gt(wh.side, 0.0) { left } else if float.lt(wh.side, 0.0) { right } else { (left + right) * 0.5 }
-        let v1 = vec.sub(vel_at(b, rt), vg)
-        let jd = vec.clamp((throttle * MAX_SPEED - vec.dot(v1, fwd)) * b.share * 0.35, -GRIP * jn, GRIP * jn)
-        punch(mut b, vec.scale(fwd, jd), rt)
-        let v2 = vec.sub(vel_at(b, rt), vg)
-        let js = vec.clamp(-vec.dot(v2, side) * b.share * 0.6, -SIDE_GRIP * jn, SIDE_GRIP * jn)
-        punch(mut b, vec.scale(side, js), rt)
+        let v = vec.sub(vel_at(b, rt), vg)
+        let jd = vec.clamp((throttle * MAX_SPEED - vec.dot(v, fwd)) * b.share * 0.7, -drive_grip * jn, drive_grip * jn)
+        let slip = vec.dot(v, side) - rolling_yaw * vec.dot(rt, fwd)
+        let js = vec.clamp(-slip * b.share * 0.88, -SIDE_GRIP * jn, SIDE_GRIP * jn)
+        let traction = vec.madd(vec.scale(fwd, jd), side, js)
+        linear = vec.add(linear, vec.add(suspension, traction))
+        angular = vec.add(angular, vec.add(vec.cross(r, suspension), vec.cross(rt, traction)))
+    }
+    b.v = vec.madd(b.v, linear, b.inv_mass)
+    b.w = vec.add(b.w, inv_inertia(b, angular))
+    if b.wheels_down >= 2 {
+        let steering = vec.min(float.abs(left - right), 1.0)
+        let yaw = vec.dot(b.w, b.m.z)
+        b.w = vec.madd(b.w, b.m.z, -yaw * (0.20 - 0.18 * steering))
     }
 }
 
@@ -897,7 +925,8 @@ fn scrape(mut b: Bot, moat_r: f64, table: Hazard, hazards_on: bool) {
                 if float.gt(depth, 0.0) {
                     let n = normal(moat_r, x, y)
                     let vg = table_velocity(table, hazards_on, x, y)
-                    let _ = floor_contact(mut b, r, depth * n.z, n, vg, SCRAPE)
+                    let skid = px.wedge != 0 && float.lt(px.c.z - px.h.z + b.com.z, 0.0)
+                    let _ = floor_contact(mut b, r, depth * n.z, n, vg, if skid { 0.05 } else { SCRAPE })
                     b.scraping = true
                 }
             }
@@ -905,9 +934,9 @@ fn scrape(mut b: Bot, moat_r: f64, table: Hazard, hazards_on: bool) {
     }
 }
 
-fn stroke_ticks(kind: u8) -> u32 { if kind == parts.FLIPPER { FLIP_TICKS } else { RAM_TICKS } }
+fn stroke_ticks(kind: u8) -> u32 { if kind == parts.FLIPPER { FLIP_TICKS } else if kind == parts.AXE { AXE_TICKS } else { RAM_TICKS } }
 
-/// Offset from the centre of mass of piston sample `s` (0..2) of a device in
+/// Offset from the centre of mass of piston sample `s` of a device in
 /// its stroke, and the stroke direction, both in world axes.
 fn piston(b: Bot, dev: Dev, s: u64) -> (vec.V3, vec.V3) {
     let f = parts.face_dir(dev.face)
@@ -915,13 +944,24 @@ fn piston(b: Bot, dev: Dev, s: u64) -> (vec.V3, vec.V3) {
     if dev.kind == parts.FLIPPER {
         let across = vec.v3(-f.y, f.x, 0.0)
         let nth: f64 = float.from_int(s)
-        let lat = (nth - 1.0) * 0.2
+        let lat = (nth - 2.0) * 0.275
         let base = vec.add(vec.madd(vec.madd(dev.at, f, 0.6), across, lat), vec.v3(0.0, 0.0, -0.19))
         let local = vec.v3(base.x, base.y, base.z + FLIP_SPEED * DT * ticks)
         return (vec.out(b.m, local), b.m.z)
     }
     let local = vec.madd(dev.at, f, 0.3 + RAM_SPEED * DT * ticks)
     (vec.out(b.m, local), vec.out(b.m, f))
+}
+
+/// Head offset and tangent of the 135-degree overhead swing in world axes.
+fn axe_head(b: Bot, dev: Dev) -> (vec.V3, vec.V3) {
+    let tick: f64 = float.from_int(dev.stroke - 1)
+    let angle = (110.0 - 135.0 * tick / float.from_int(AXE_TICKS - 1)) * vec.PI / 180.0
+    let (sn, cs) = std.float.sin_cos(angle)
+    let f = parts.face_dir(dev.face)
+    let arm = vec.madd(vec.scale(f, cs), vec.up(), sn)
+    let tangent = vec.madd(vec.scale(f, sn), vec.up(), -cs)
+    (vec.out(b.m, vec.madd(dev.at, arm, AXE_REACH)), vec.out(b.m, tangent))
 }
 
 fn vec_min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
@@ -951,23 +991,23 @@ fn actuate(mut b: Bot, moat_r: f64) -> u32 {
             // the chassis feels the opposite torque.
             let f = parts.face_dir(dev.face)
             let axis = if dev.kind == parts.DRUM { vec.out(b.m, vec.v3(f.y, -f.x, 0.0)) } else { b.m.z }
-            let torque = vec.scale(vec.cross(b.w, vec.scale(axis, inertia * omega)), -0.45)
+            let torque = vec.scale(vec.cross(b.w, vec.scale(axis, inertia * omega)), -0.16)
             let size = vec.len(torque)
-            let capped = if float.gt(size, 1800.0) { vec.scale(torque, 1800.0 / size) } else { torque }
+            let capped = if float.gt(size, 650.0) { vec.scale(torque, 650.0 / size) } else { torque }
             b.w = vec.add(b.w, inv_inertia(b, vec.scale(capped, DT)))
-        } else if dev.kind == parts.FLIPPER || dev.kind == parts.RAM {
+        } else if dev.kind == parts.FLIPPER || dev.kind == parts.RAM || dev.kind == parts.AXE {
             if dev.stroke > 0 {
-                b.devs[k].stroke = if dev.stroke >= stroke_ticks(dev.kind) + 16 { 0 } else { dev.stroke + 1 }
+                b.devs[k].stroke = if dev.stroke >= stroke_ticks(dev.kind) + (if dev.kind == parts.AXE { 0 } else { 16 }) { 0 } else { dev.stroke + 1 }
             } else if live && b.cmd.fire[k] && dev.cool == 0 {
                 b.devs[k].stroke = 1
-                b.devs[k].cool = if dev.kind == parts.FLIPPER { FLIP_COOL } else { RAM_COOL }
+                b.devs[k].cool = if dev.kind == parts.FLIPPER { FLIP_COOL } else if dev.kind == parts.AXE { AXE_COOL } else { RAM_COOL }
                 b.devs[k].spent = 0.0
                 let bit: u32 = int.truncate(k)
                 fired = fired | (1u32 << bit)
             }
             let now = b.devs[k]
             if now.kind == parts.FLIPPER && now.stroke >= 1 && now.stroke <= FLIP_TICKS {
-                for s in 0u64 .. 3 {
+                for s in 0u64 .. FLIP_SAMPLES {
                     let (r, dir) = piston(b, now, s)
                     let x = b.p.x + r.x
                     let y = b.p.y + r.y
@@ -980,6 +1020,16 @@ fn actuate(mut b: Bot, moat_r: f64) -> u32 {
                             punch(mut b, vec.scale(n, j), r)
                         }
                     }
+                }
+            } else if now.kind == parts.AXE && now.stroke > 0 && float.lt(b.m.z.z, -0.3) {
+                let (r, _) = axe_head(b, now)
+                let p = vec.add(b.p, r)
+                let depth = height(moat_r, p.x, p.y) - p.z
+                if float.gt(depth, 0.0) {
+                    let n = normal(moat_r, p.x, p.y)
+                    let lift = vec.min(depth / DT, 10.0) - vec.dot(vel_at(b, r), n)
+                    let j = vec.clamp(lift / give(b, r, n), 0.0, b.mass * 3.0)
+                    punch(mut b, vec.scale(n, j), r)
                 }
             }
         } else if dev.kind == parts.EMP {
@@ -1025,11 +1075,13 @@ fn cell_axis(x: f64) -> u64 {
 /// touch or to reach with a weapon.
 fn index(mut w: World) {
     let cells = GRID_N * GRID_N
+    let mut longest: f64 = 0.0
     list.fill_slice(mut w.cell_start, 0, cells + 2, 0)
     for i in 0 .. MAX_BOTS {
         if w.bots[i].live {
             let c = cell_axis(w.bots[i].p.x) + GRID_N * cell_axis(w.bots[i].p.y)
             w.cell_start[c + 1] += 1
+            longest = vec.max(longest, w.bots[i].attack_radius)
         }
     }
     for c in 0 .. cells { w.cell_start[c + 1] += w.cell_start[c] }
@@ -1050,12 +1102,12 @@ fn index(mut w: World) {
     list.clear(mut w.near)
     for i in 0 .. MAX_BOTS {
         if !w.bots[i].live { continue }
-        let cx = cell_axis(w.bots[i].p.x)
-        let cy = cell_axis(w.bots[i].p.y)
-        let x0 = if cx > 0 { cx - 1 } else { 0 }
-        let y0 = if cy > 0 { cy - 1 } else { 0 }
-        let x1 = if cx + 1 < GRID_N { cx + 1 } else { cx }
-        let y1 = if cy + 1 < GRID_N { cy + 1 } else { cy }
+        let p = w.bots[i].p
+        let span = w.bots[i].attack_radius + longest
+        let x0 = cell_axis(p.x - span)
+        let x1 = cell_axis(p.x + span)
+        let y0 = cell_axis(p.y - span)
+        let y1 = cell_axis(p.y + span)
         for gy in y0 .. y1 + 1 {
             for gx in x0 .. x1 + 1 {
                 let c = gx + GRID_N * gy
@@ -1064,7 +1116,7 @@ fn index(mut w: World) {
                 for k in lo .. hi {
                     let j = at16(w.cell_items[k])
                     if j > i {
-                        let reach = w.bots[i].radius + w.bots[j].radius + 0.9
+                        let reach = vec.max(w.bots[i].attack_radius + w.bots[j].radius, w.bots[j].attack_radius + w.bots[i].radius)
                         if float.lt(vec.len2(vec.sub(w.bots[i].p, w.bots[j].p)), reach * reach) && list.len(w.near) < 4096 {
                             list.push(mut w.near, (id16(i), id16(j)))
                         }
@@ -1216,8 +1268,9 @@ fn strike(mut w: World, a: u64, b: u64) {
             let drum = dev.kind == parts.DRUM
             if dev.quiet > 0 || float.lt(dev.omega, 50.0) { continue }
             let f = parts.face_dir(dev.face)
-            let ra0 = vec.out(w.bots[a].m, if drum { vec.madd(dev.at, f, 0.22) } else { dev.at })
-            let c = vec.add(w.bots[a].p, ra0)
+            let axle = vec.out(w.bots[a].m, vec.v3(-f.y, f.x, 0.0))
+            let hub = vec.add(w.bots[a].p, vec.out(w.bots[a].m, if drum { vec.madd(dev.at, f, 0.22) } else { dev.at }))
+            let c = if drum { vec.madd(hub, axle, vec.clamp(vec.dot(vec.sub(w.bots[b].p, hub), axle), -0.55, 0.55)) } else { hub }
             let (rb, d) = closest(w.bots[b], c)
             let reach = if drum { DRUM_REACH } else { BAR_REACH }
             if float.ge(d, reach) { continue }
@@ -1238,11 +1291,23 @@ fn strike(mut w: World, a: u64, b: u64) {
             w.bots[a].devs[k].quiet = 14
             note(mut w, EV_HIT, level(j, 1000.0), id16(a), id16(b), x, 0)
             hurt(mut w, b, id16(a), x, j * 0.11)
+        } else if dev.kind == parts.AXE && dev.stroke >= 7 && dev.stroke <= AXE_TICKS && float.eq(dev.spent, 0.0) {
+            let (ra, dir) = axe_head(w.bots[a], dev)
+            let tip = vec.add(w.bots[a].p, ra)
+            let (rb, gap) = closest(w.bots[b], tip)
+            if float.gt(gap, 0.18) { continue }
+            let at = vec.add(w.bots[b].p, rb)
+            let j = vec.min(720.0, 14.0 / (give(w.bots[a], ra, dir) + give(w.bots[b], rb, dir)))
+            punch(mut w.bots[b], vec.scale(dir, j), rb)
+            punch(mut w.bots[a], vec.scale(dir, -0.35 * j), ra)
+            w.bots[a].devs[k].spent = j
+            note(mut w, EV_HIT, level(j, 720.0), id16(a), id16(b), at, 0)
+            hurt(mut w, b, id16(a), at, 55.0 + 0.11 * j)
         } else if (dev.kind == parts.FLIPPER || dev.kind == parts.RAM) && dev.stroke >= 1 && dev.stroke <= stroke_ticks(dev.kind) {
             let flipper = dev.kind == parts.FLIPPER
             let speed = if flipper { FLIP_SPEED } else { RAM_SPEED }
             let budget = if flipper { FLIP_BUDGET } else { RAM_BUDGET }
-            let samples: u64 = if flipper { 3 } else { 1 }
+            let samples: u64 = if flipper { FLIP_SAMPLES } else { 1 }
             for s in 0 .. samples {
                 let (ra, dir) = piston(w.bots[a], dev, s)
                 let x = vec.add(w.bots[a].p, ra)

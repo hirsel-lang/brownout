@@ -5,18 +5,16 @@
   "hue": 142,
   "parts": [
     {"part": "Core", "at": [3, 2, 0]},
-    {"part": "HorizontalBar", "at": [3, 2, 1]},
-    {"part": "HeavySteel", "at": [4, 1, 0]},
-    {"part": "LightFrame", "at": [4, 2, 0]},
-    {"part": "HeavySteel", "at": [4, 3, 0]},
+    {"part": "HorizontalBar", "at": [4, 2, 1], "face": "+x"},
+    {"part": "HeavySteel", "at": [2, 2, 0]},
+    {"part": "HeavySteel", "at": [3, 0, 0]},
+    {"part": "HeavySteel", "at": [3, 4, 0]},
+    {"part": "HeavySteel", "at": [4, 2, 0]},
     {"part": "LightFrame", "at": [3, 1, 0]},
     {"part": "LightFrame", "at": [3, 3, 0]},
-    {"part": "HeavySteel", "at": [2, 1, 0]},
-    {"part": "LightFrame", "at": [2, 2, 0]},
-    {"part": "HeavySteel", "at": [2, 3, 0]},
-    {"part": "GripWheel", "at": [4, 0, 0]},
-    {"part": "GripWheel", "at": [4, 4, 0]},
-    {"part": "GripWheel", "at": [2, 0, 0]},
-    {"part": "GripWheel", "at": [2, 4, 0]}
+    {"part": "GripWheel", "at": [2, 1, 0]},
+    {"part": "GripWheel", "at": [2, 3, 0]},
+    {"part": "GripWheel", "at": [4, 1, 0]},
+    {"part": "GripWheel", "at": [4, 3, 0]}
   ]
 }

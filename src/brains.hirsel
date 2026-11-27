@@ -12,12 +12,15 @@ pub const GREMLIN_LOOP: u8 = 6
 pub const GREMLIN_DIV: u8 = 7
 pub const GREMLIN_OOM: u8 = 8
 
+pub const AXE: u8 = 9
+
 pub type Mem =
     Idle
     | Wedge(wedge.brain.Memory)
     | Flipper(flipper.brain.Memory)
     | Drum(drum.brain.Memory)
     | Bar(bar.brain.Memory)
+    | Axe(axe.brain.Memory)
     | Plow(plow.brain.Memory)
     | GremlinLoop(gremlin_loop.brain.Memory)
     | GremlinDiv(gremlin_div.brain.Memory)
@@ -38,7 +41,7 @@ pub type Outcome { cmd: botapi.abi.Cmd, fault: u8, site: u64 }
 
 pub fn by_name(name: String) -> Option[u8] {
     if name == "idle" { Some(IDLE) } else if name == "wedge" { Some(WEDGE) } else if name == "flipper" { Some(FLIPPER) }
-    else if name == "drum" { Some(DRUM) } else if name == "bar" { Some(BAR) } else if name == "plow" { Some(PLOW) }
+    else if name == "drum" { Some(DRUM) } else if name == "bar" { Some(BAR) } else if name == "axe" { Some(AXE) } else if name == "plow" { Some(PLOW) }
     else if name == "gremlin_loop" { Some(GREMLIN_LOOP) } else if name == "gremlin_div" { Some(GREMLIN_DIV) }
     else if name == "gremlin_oom" { Some(GREMLIN_OOM) } else { None }
 }
@@ -48,6 +51,7 @@ pub fn boot(brain: u8) -> Mem {
     else if brain == FLIPPER { Flipper(flipper.brain.boot()) }
     else if brain == DRUM { Drum(drum.brain.boot()) }
     else if brain == BAR { Bar(bar.brain.boot()) }
+    else if brain == AXE { Axe(axe.brain.boot()) }
     else if brain == PLOW { Plow(plow.brain.boot()) }
     else if brain == GREMLIN_LOOP { GremlinLoop(gremlin_loop.brain.boot()) }
     else if brain == GREMLIN_DIV { GremlinDiv(gremlin_div.brain.boot()) }
@@ -112,6 +116,10 @@ pub fn run(mut mem: Mem, p: botapi.abi.Pilot, s: botapi.abi.Sense, steps: u64, c
             let r = bound bytes cap { bound steps steps { isolate(fn() -> (botapi.abi.Cmd, bar.brain.Memory) { bar.brain.tick(p, s, m) }) } }
             match settle(take r) { Ok((cmd, next)) => { mem = Bar(next); Outcome(cmd: cmd, fault: OK, site: 0) }, Error(f) => faulted(f) }
         },
+        Axe(m) => {
+            let r = bound bytes cap { bound steps steps { isolate(fn() -> (botapi.abi.Cmd, axe.brain.Memory) { axe.brain.tick(p, s, m) }) } }
+            match settle(take r) { Ok((cmd, next)) => { mem = Axe(next); Outcome(cmd: cmd, fault: OK, site: 0) }, Error(f) => faulted(f) }
+        },
         Plow(m) => {
             let r = bound bytes cap { bound steps steps { isolate(fn() -> (botapi.abi.Cmd, plow.brain.Memory) { plow.brain.tick(p, s, m) }) } }
             match settle(take r) { Ok((cmd, next)) => { mem = Plow(next); Outcome(cmd: cmd, fault: OK, site: 0) }, Error(f) => faulted(f) }
@@ -134,5 +142,5 @@ pub fn run(mut mem: Mem, p: botapi.abi.Pilot, s: botapi.abi.Sense, steps: u64, c
 /// Bot memory rides by value and must stay under 1 KiB.
 pub fn memory_fits() -> bool {
     bytes[wedge.brain.Memory] <= 1024 && bytes[flipper.brain.Memory] <= 1024 && bytes[drum.brain.Memory] <= 1024
-        && bytes[bar.brain.Memory] <= 1024 && bytes[plow.brain.Memory] <= 1024
+        && bytes[bar.brain.Memory] <= 1024 && bytes[axe.brain.Memory] <= 1024 && bytes[plow.brain.Memory] <= 1024
 }

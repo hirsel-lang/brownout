@@ -15,7 +15,7 @@ pub fn tick(pilot: botapi.abi.Pilot, s: botapi.abi.Sense, m: Memory) -> (botapi.
     let mut fire = false
     if pilot.linked {
         drive = pilot.throttle
-        turn = pilot.steer
+        turn = pilot.steer * (if float.gt(float.abs(drive), 0.2) { 0.65 } else { 0.95 })
         fire = pilot.a
     } else if s.upside_down {
         // Wait for the tumble to settle, then punch the floor.

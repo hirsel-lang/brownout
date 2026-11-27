@@ -8,7 +8,7 @@ const port = Number(process.argv[2] ?? 8097);
 const base = `http://127.0.0.1:${port}`;
 const fail = (why) => { console.error('FAIL', why); process.exit(1); };
 
-for (const path of ['/', '/app.js', '/wire.js', '/style.css', '/vendor/three.module.min.js', '/vendor/three.core.min.js', '/abi.hirsel', '/src/wedge.hirsel', '/src/plow.hirsel', '/blueprint/drum.json']) {
+for (const path of ['/', '/app.js', '/wire.js', '/style.css', '/vendor/three.module.min.js', '/vendor/three.core.min.js', '/abi.hirsel', '/src/wedge.hirsel', '/src/plow.hirsel', '/src/axe.hirsel', '/blueprint/axe.json', '/blueprint/drum.json']) {
   const res = await fetch(base + path);
   const body = await res.arrayBuffer();
   console.log(`GET ${path} -> ${res.status} ${res.headers.get('content-type')} ${body.byteLength} B`);
@@ -37,6 +37,8 @@ ws.onmessage = (ev) => {
     seen.welcome = wire.welcome(ev.data);
     const w = seen.welcome;
     console.log(`Welcome: client ${w.client}, arena R ${w.arenaR} m, ${w.hazards.length} hazards, ${w.designs.length} designs (${w.designs.slice(0, w.premades).map((d) => `${d.name} ${d.cost}pt ${d.mass}kg`).join(', ')})`);
+    const premades = w.designs.slice(0, w.premades).map((design) => design.dir);
+    if (premades.join(',') !== 'wedge,flipper,drum,bar,axe,plow') fail('unexpected premade roster ' + premades);
     ws.send(wire.spawn(1));
   } else if (k === wire.SNAPSHOT) {
     const s = wire.snapshot(ev.data);

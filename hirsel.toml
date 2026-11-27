@@ -11,6 +11,7 @@ wedge = { major = 1, path = "bots/wedge" }
 flipper = { major = 1, path = "bots/flipper" }
 drum = { major = 1, path = "bots/drum" }
 bar = { major = 1, path = "bots/bar" }
+axe = { major = 1, path = "bots/axe" }
 plow = { major = 1, path = "bots/plow" }
 gremlin_loop = { major = 1, path = "bots/gremlin_loop" }
 gremlin_div = { major = 1, path = "bots/gremlin_div" }
@@ -42,7 +43,7 @@ dirs = ["."]
 "src/tests.hirsel" = "tests"
 
 [workspace]
-members = ["botapi", "vendor/mcp", "bots/wedge", "bots/flipper", "bots/drum", "bots/bar", "bots/plow", "bots/gremlin_loop", "bots/gremlin_div", "bots/gremlin_oom"]
+members = ["botapi", "vendor/mcp", "bots/wedge", "bots/flipper", "bots/drum", "bots/bar", "bots/axe", "bots/plow", "bots/gremlin_loop", "bots/gremlin_div", "bots/gremlin_oom"]
 
 [workspace.package]
 charge = "charge-v1"

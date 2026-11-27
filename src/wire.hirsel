@@ -224,12 +224,17 @@ pub fn snapshot(w: arena.World, m: Metrics) -> Bytes {
         list.put_word_le(mut b, bot.mask)
         let mut spin: u8 = 0
         let mut act: u8 = 0
+        let mut has_arm = false
         for k in 0 .. bot.ndev {
             let dev = bot.devs[k]
             if dev.kind == parts.DRUM { spin = frac(dev.omega / 260.0) }
             if dev.kind == parts.BAR { spin = frac(dev.omega / 180.0) }
-            if dev.kind == parts.FLIPPER || dev.kind == parts.RAM { act = u8of(wide(dev.stroke)) }
-            if dev.kind == parts.EMP {
+            if dev.kind == parts.FLIPPER || dev.kind == parts.RAM || dev.kind == parts.AXE {
+                let stroke = u8of(wide(dev.stroke))
+                if !has_arm || stroke > act { act = stroke }
+                has_arm = true
+            }
+            if dev.kind == parts.EMP && !has_arm {
                 let cool: f64 = float.from_int(dev.cool)
                 act = frac(1.0 - cool / 600.0)
             }

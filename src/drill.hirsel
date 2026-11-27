@@ -38,9 +38,11 @@ pub fn drive_straight(root: Dir) -> Result[Drill, String] waits {
     let mut w = quiet(root, 1)?
     let bot = place(mut w, roster.WEDGE, 30.0, -20.0, vec.PI * 0.5, 1)?
     arena.set_auto(mut w, bot, 1, false)
+    let mut at_speed: u64 = 0
     for t in 0u64 .. 180 {
         arena.steer(mut w, bot, 1, 1.0, 0.0, false, false)
         arena.step(mut w)
+        if at_speed == 0 && float.ge(w.bots[bot].v.y, 8.0) { at_speed = t + 1 }
     }
     let b = w.bots[bot]
     let ahead = b.p.y + 20.0
@@ -53,7 +55,17 @@ pub fn drive_straight(root: Dir) -> Result[Drill, String] waits {
     put(mut note, " m, veer ", veer)
     put(mut note, " rad, speed ", speed)
     put(mut note, " m/s, up ", b.m.z.z)
-    let pass = b.live && float.gt(ahead, 18.0) && float.lt(ahead, 27.0) && float.lt(drift, 0.5) && float.lt(veer, 0.05)
+    let start = b.p
+    for t in 0u64 .. 60 {
+        arena.steer(mut w, bot, 1, 0.0, 0.0, false, false)
+        arena.step(mut w)
+    }
+    let stop_distance = vec.len(vec.sub(w.bots[bot].p, start))
+    count(mut note, ", 8 m/s at tick ", at_speed)
+    put(mut note, ", coast stop ", stop_distance)
+    string.push(mut note, " m")
+    let pass = at_speed > 0 && at_speed <= 40 && float.lt(stop_distance, 3.0) && float.lt(vec.len(w.bots[bot].v), 0.1)
+        && b.live && float.gt(ahead, 18.0) && float.lt(ahead, 27.0) && float.lt(drift, 0.5) && float.lt(veer, 0.05)
         && float.gt(speed, 7.5) && float.le(speed, 9.2) && float.gt(b.m.z.z, 0.97)
     Ok(Drill(name: "drive_straight", pass: pass, note: take note))
 }
@@ -61,8 +73,12 @@ pub fn drive_straight(root: Dir) -> Result[Drill, String] waits {
 /// A Flipper dropped on its back must put itself on its wheels with its own
 /// arm, driven by its own brain, well inside the turtle count-out.
 pub fn self_right(root: Dir) -> Result[Drill, String] waits {
+    right_chassis(root, roster.FLIPPER)
+}
+
+pub fn right_chassis(root: Dir, design: u64) -> Result[Drill, String] waits {
     let mut w = quiet(root, 2)?
-    let bot = place(mut w, roster.FLIPPER, -30.0, 10.0, 0.3, 0)?
+    let bot = place(mut w, design, -30.0, 10.0, 0.3, 0)?
     arena.capsize(mut w, bot)
     let mut inverted_at: u64 = 0
     let mut upright_at: u64 = 0

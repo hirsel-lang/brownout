@@ -9,7 +9,78 @@ fn settle(take r: Result[drill.Drill, String]) {
 fn drive_straight(root: Dir) -> Result[(), ()] waits { settle(drill.drive_straight(root)); Ok(()) }
 
 @test
+fn premades_steer_and_settle(root: Dir) -> Result[(), ()] waits {
+    let mut w = result.unwrap(roster.arena(root, 8))
+    w.hazards_on = false
+    for design in 0 .. roster.PREMADES {
+        let slot = option.unwrap(arena.spawn_at(mut w, design, -30.0, 20.0, 0.0, 1))
+        for t in 0u64 .. 120 {
+            // Drive, hold right for half a second, then release the stick.
+            arena.steer(mut w, slot, 1, if t < 90 { 0.8 } else { 0.0 }, if t >= 60 && t < 90 { 1.0 } else { 0.0 }, false, false)
+            arena.step(mut w)
+        }
+        let b = w.bots[slot]
+        let heading = vec.atan2(b.m.x.y, b.m.x.x)
+        if !b.live || b.faults > 0 || float.gt(heading, -0.25) || float.lt(heading, -2.5)
+            || float.gt(float.abs(b.w.z), 0.1) || float.gt(vec.len(b.v), 0.2) || float.lt(b.m.z.z, 0.9) {
+            let mut why = roster.dir_name(design)
+            string.push(mut why, " steering: final heading, yaw rate, speed, upright = ")
+            for value in [heading, b.w.z, vec.len(b.v), b.m.z.z] {
+                std.float.push_fixed64(mut why, value, 3)
+                string.push(mut why, " ")
+            }
+            fail(take why)
+        }
+        arena.scrap(mut w, slot, arena.WITHDRAWN)
+    }
+    Ok(())
+}
+
+@test
 fn self_right(root: Dir) -> Result[(), ()] waits { settle(drill.self_right(root)); Ok(()) }
+
+@test
+fn axe_self_right(root: Dir) -> Result[(), ()] waits { settle(drill.right_chassis(root, roster.AXE)); Ok(()) }
+
+@test
+fn axe_strikes_once_and_shears(root: Dir) -> Result[(), ()] waits {
+    let mut w = result.unwrap(roster.arena(root, 9))
+    w.hazards_on = false
+    let axe = option.unwrap(arena.spawn_at(mut w, roster.AXE, -30.0, 20.0, 0.0, 1))
+    let prey = option.unwrap(arena.spawn_at(mut w, roster.FLIPPER, -27.9, 20.0, 0.0, 2))
+    let rear = option.unwrap(arena.spawn_at(mut w, roster.FLIPPER, -32.2, 20.0, 0.0, 3))
+    let attacker: u16 = int.truncate(axe)
+    let target: u16 = int.truncate(prey)
+    let behind: u16 = int.truncate(rear)
+    let mask = w.bots[prey].mask
+    let mut fired: u64 = 0
+    let mut hits: u64 = 0
+    let mut shears: u64 = 0
+    let mut last_stroke: u32 = 0
+    for t in 0u64 .. 60 {
+        arena.steer(mut w, axe, 1, 0.0, 0.0, t >= 20, false)
+        list.clear(mut w.events)
+        arena.step(mut w)
+        let stroke = w.bots[axe].devs[0].stroke
+        if stroke > 0 {
+            if stroke != last_stroke + 1 || stroke > 14 { fail("axe stroke outside its 14-tick swing") }
+            last_stroke = stroke
+        }
+        for k in 0 .. list.len(w.events) {
+            let e = w.events[k]
+            if e.kind == arena.EV_FIRE && e.a == attacker && e.v == parts.AXE { fired += 1 }
+            if e.kind == arena.EV_HIT && e.a == attacker {
+                if e.b == behind { fail("axe hit a bot behind the mount") }
+                if e.b == target { hits += 1 }
+            }
+            if e.kind == arena.EV_SHEAR && e.a == target { shears += 1 }
+        }
+    }
+    if fired != 1 || last_stroke != 14 { fail("held trigger did not produce one complete axe swing during cooldown") }
+    if hits != 1 { fail("axe head did not land exactly once on the front target") }
+    if shears == 0 || w.bots[prey].mask == mask { fail("axe failed to shear the struck frame") }
+    Ok(())
+}
 
 @test
 fn shove_dummy(root: Dir) -> Result[(), ()] waits { settle(drill.shove_dummy(root)); Ok(()) }

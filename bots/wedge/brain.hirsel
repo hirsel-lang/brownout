@@ -12,7 +12,7 @@ pub fn tick(pilot: botapi.abi.Pilot, s: botapi.abi.Sense, m: Memory) -> (botapi.
     let mut turn: f64 = 0.0
     if pilot.linked {
         drive = pilot.throttle
-        turn = pilot.steer
+        turn = pilot.steer * (if float.gt(float.abs(drive), 0.2) { 0.65 } else { 0.95 })
     } else if float.lt(s.rim_range, 6.0) && float.lt(float.abs(s.rim_bearing), 1.7) {
         // The moat is ahead: swing away from it.
         drive = 0.35

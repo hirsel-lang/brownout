@@ -151,7 +151,7 @@ ok(deploySchema.required.includes('blueprint_json') && deploySchema.required.inc
 
 const rules = await mcp.call('rules', {});
 ok(!rules.error, 'rules', rules.text);
-for (const want of ['botapi.abi', 'pub type Sense', 'VerticalDrum', 'HorizontalBar', '100 points', 'pub fn tick', '### Example: wedge', '### Example: flipper', '### Example: drum']) {
+for (const want of ['botapi.abi', 'pub type Sense', 'VerticalDrum', 'HorizontalBar', '| Axe | 18 | 15 | 75 |', '100 points', 'pub fn tick', '### Example: wedge', '### Example: flipper', '### Example: drum']) {
   ok(rules.text.includes(want), `rules does not mention ${want}`);
 }
 console.log(`rules -> ${rules.text.length} bytes of catalog, ABI, primer and three example bots`);
@@ -175,13 +175,13 @@ ok(!primed.error && primed.data?.pass === true, 'the example brain in `rules` do
 console.log('check (the primer example from rules) -> pass');
 
 // Every premade brain goes through the same path a custom bot does.
-for (const dir of ['wedge', 'flipper', 'drum', 'bar', 'plow']) {
+for (const dir of ['wedge', 'flipper', 'drum', 'bar', 'axe', 'plow']) {
   const src = await (await fetch(`${base}/src/${dir}.hirsel`)).text();
   const bp = await (await fetch(`${base}/blueprint/${dir}.json`)).text();
   const r = await mcp.call('check', { blueprint_json: bp, brain_hirsel: src });
   ok(!r.error && r.data?.pass === true && r.data.compiler.accepted, `check refused the premade ${dir}`, r.text);
 }
-console.log('check (wedge, flipper, drum, bar, plow as custom bots) -> all pass');
+console.log('check (wedge, flipper, drum, bar, axe, plow as custom bots) -> all pass');
 
 const heavy = JSON.stringify({ name: 'too much', chip: 2, hue: 1, parts: [...frame, { part: 'VerticalDrum', at: [5, 1, 0] }, { part: 'HorizontalBar', at: [5, 3, 0] }, { part: 'EmpPulse', at: [4, 2, 1] }] });
 const overBudget = await mcp.call('check', { blueprint_json: heavy, brain_hirsel: spinBrain });
@@ -274,7 +274,7 @@ const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 const A = browser('browser A', tokenA);
 const B = browser('browser B', tokenB);
 await until('both Welcomes', () => A.welcome && B.welcome);
-ok(A.welcome.premades === 5, 'Welcome: premades should still be 5', A.welcome.premades);
+ok(A.welcome.premades === 6, 'Welcome: expected six premades', A.welcome.premades);
 const before = A.welcome.designs.length;
 console.log(`two browsers on /hirsel: Welcome with ${before} designs (${A.welcome.premades} premade), TOKEN sent`);
 await sleep(150);
@@ -291,7 +291,7 @@ ok(unsigned.error && unsigned.text.includes('token'), 'deploy without any token 
 const dep = await mcp.call('deploy', { blueprint_json: bpA, brain_hirsel: spinBrain });
 ok(!dep.error && dep.data?.deployed === true && dep.data.live === true, 'deploy', dep.text);
 const id = dep.data.design_id;
-ok(id >= 5 && dep.data.dir === `custom_${id}` && dep.data.name === nameA, 'deploy: design_id, dir and name', dep.data);
+ok(id >= A.welcome.premades && dep.data.dir === `custom_${id}` && dep.data.name === nameA, 'deploy: design_id, dir and name', dep.data);
 console.log(`deploy -> design ${id} (${dep.data.dir}), pack ${dep.data.pack} slot ${dep.data.pack_slot} with ${dep.data.pack_bots} bot(s): pack build + start ${dep.data.pack_build_ms} ms (process ready in ${dep.data.pack_ready_ms} ms), whole call ${dep.ms} ms`);
 
 await until('DESIGN on both browsers and READY on A', () => A.designs.length > 0 && B.designs.length > 0 && A.readies.length > 0);

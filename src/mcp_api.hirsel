@@ -861,7 +861,7 @@ fn put_side(mut s: String, k: String, w: arena.World, slot: u64, dealt: u64, cau
 
 /// A 30 s one-on-one against a premade, both on their own brains, hazards on.
 fn spar(mut f: Forge, blueprint: String, brain: String, opponent: String) -> Result[String, String] waits {
-    let Some(foe_design) = opponent_of(opponent) else { return Error(string.from("opponent is one of: wedge, flipper, drum, bar, plow")) }
+    let Some(foe_design) = opponent_of(opponent) else { return Error(string.from("opponent is one of: wedge, flipper, drum, bar, axe, plow")) }
     if !has_exec(f) { return Error(no_bench()) }
     let v = vet(mut f, blueprint, brain)
     if !v.pass || !v.compiled { return Error(refusal("the bot does not pass check, so no spar ran", v)) }
@@ -1245,7 +1245,8 @@ fn rules_head(mut s: String) {
     string.push(mut s, "- Every structural cell must be 6-connected to the Core; every wheel and device must touch a structural cell joined to the Core.\n")
     string.push(mut s, "- It must stand: at least 3 ground contacts (wheels, or the lips of bottom-layer wedges) that enclose the centre of mass.\n\n")
     string.push(mut s, "| part | cost | mass kg | hp | kind |\n|---|---|---|---|---|\n")
-    for k in 0u8 .. 11 {
+    for id in 0 .. parts.KINDS {
+        let k: u8 = int.truncate(id)
         string.push(mut s, "| ")
         string.push(mut s, parts.kind_name(k))
         string.push(mut s, " | ")
@@ -1255,10 +1256,10 @@ fn rules_head(mut s: String) {
         string.push(mut s, " | ")
         std.float.push_fixed64(mut s, parts.hp(k), 0)
         string.push(mut s, " | ")
-        string.push(mut s, if k == parts.WHEEL { "wheel: drive and grip" } else if parts.structural(k) { "structural" } else if k == parts.RADAR { "device: sees 8 contacts to 45 m (without it: the nearest one inside 15 m)" } else if parts.spinner(k) { "device: spinner, `cmd.spin[slot]` 0..1" } else { "device: fires on `cmd.fire[slot]`" })
+        string.push(mut s, if k == parts.WHEEL { "wheel: drive and grip" } else if parts.structural(k) { "structural" } else if k == parts.RADAR { "device: sees 8 contacts to 45 m (without it: the nearest one inside 15 m)" } else if k == parts.AXE { "overhead pick: downward strike and self-righting arm" } else if parts.spinner(k) { "device: spinner, `cmd.spin[slot]` 0..1" } else { "device: fires on `cmd.fire[slot]`" })
         string.push(mut s, " |\n")
     }
-    string.push(mut s, "\nDevice slots are numbered in blueprint order over the non-wheel, non-structural parts (Ram, Flipper, EmpPulse, VerticalDrum, HorizontalBar, Radar): the first such part is slot 0. `sense.ready[slot]` and `cmd.fire[slot]` / `cmd.spin[slot]` use that slot.\n\n")
+    string.push(mut s, "\nDevice slots are numbered in blueprint order over the non-wheel, non-structural parts (Ram, Flipper, EmpPulse, VerticalDrum, HorizontalBar, Radar, Axe): the first such part is slot 0. `sense.ready[slot]` and `cmd.fire[slot]` / `cmd.spin[slot]` use that slot.\n\n")
     string.push(mut s, "| chip | cost | steps per brain tick | bytes per brain tick |\n|---|---|---|---|\n")
     for c in 0u8 .. 3 {
         string.push(mut s, "| ")
@@ -1292,7 +1293,7 @@ fn rules_primer(mut s: String) {
     string.push(mut s, "\n## Tools\n\n")
     string.push(mut s, "- `check { blueprint_json, brain_hirsel }`: blueprint rules with a layer map, the ECU profile, then the real compiler. Returns `pass` and every diagnostic with file, line and column.\n")
     string.push(mut s, "- `drill { blueprint_json, brain_hirsel, drill_name? }`: `drive_straight`, `self_right`, `shove_dummy`, `spinner_hit`, `load`, or `all` (default). Each reports telemetry, what it needs to pass, and ECU faults.\n")
-    string.push(mut s, "- `spar { blueprint_json, brain_hirsel, opponent? }`: a deterministic 1800-tick (30 s) one-on-one against `wedge` (default), `flipper`, `drum`, `bar` or `plow`.\n")
+    string.push(mut s, "- `spar { blueprint_json, brain_hirsel, opponent? }`: a deterministic 1800-tick (30 s) one-on-one against `wedge` (default), `flipper`, `drum`, `bar`, `axe` or `plow`.\n")
     string.push(mut s, "- `deploy { blueprint_json, brain_hirsel, token? }`: puts the bot in the live arena for your token (one design per token; deploying again replaces it). One deploy per 10 s.\n")
     string.push(mut s, "- `fight_report { token? }`: how your deployed bot is doing: status, score, kills, death cause and the exact last ECU fault.\n")
 }
@@ -1319,7 +1320,7 @@ pub fn tools() -> List[mcp.server.Direct[Ctx]] {
     about(mut drill_notes, "drill_name", "drive_straight, self_right, shove_dummy, spinner_hit, load, or all (default).")
     list.push(mut out, mcp.server.Direct(name: string.from("drill"), description: string.from("Run deterministic drills on a bot in a private arena: drive_straight, self_right, shove_dummy, spinner_hit, load (ECU budget under brown-out), or all. Returns pass/fail, telemetry and ECU fault info per drill."), input_schema: result.unwrap(mcp.server.schema((result.unwrap(std.json.interop()) : std.json.Format[DrillIn]), take drill_notes)), call: tool_drill))
     let mut spar_notes = bot_notes()
-    about(mut spar_notes, "opponent", "wedge (default), flipper, drum, bar or plow.")
+    about(mut spar_notes, "opponent", "wedge (default), flipper, drum, bar, axe or plow.")
     list.push(mut out, mcp.server.Direct(name: string.from("spar"), description: string.from("Fight a deterministic 1800-tick one-on-one against a premade bot in a private arena. Returns the result, score, hits, parts sheared, kills, survival ticks and ECU faults for both sides."), input_schema: result.unwrap(mcp.server.schema((result.unwrap(std.json.interop()) : std.json.Format[SparIn]), take spar_notes)), call: tool_spar))
     let mut deploy_notes = bot_notes()
     about(mut deploy_notes, "token", "Your player token, when the MCP connection carries none (Authorization: Bearer or ?token=).")

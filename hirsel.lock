@@ -2,6 +2,11 @@
 version = 1
 
 [[package]]
+id = "axe@1"
+source = "member:bots/axe"
+edges = ["botapi@1"]
+
+[[package]]
 id = "bar@1"
 source = "member:bots/bar"
 edges = ["botapi@1"]
@@ -14,7 +19,7 @@ edges = []
 [[package]]
 id = "brownout@1"
 source = "member:."
-edges = ["bar@1", "botapi@1", "drum@1", "flipper@1", "gremlin_div@1", "gremlin_loop@1", "gremlin_oom@1", "mcp@1", "plow@1", "std@1", "wedge@1"]
+edges = ["axe@1", "bar@1", "botapi@1", "drum@1", "flipper@1", "gremlin_div@1", "gremlin_loop@1", "gremlin_oom@1", "mcp@1", "plow@1", "std@1", "wedge@1"]
 
 [[package]]
 id = "drum@1"
