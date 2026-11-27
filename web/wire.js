@@ -9,8 +9,8 @@ export const SUBPROTOCOL = 'hirsel.4';
 export const EV = { HIT: 1, SHEAR: 2, FAULT: 3, KILL: 4, FIRE: 5, EMP: 6, HAZARD: 7, SPAWN: 8, PICKUP: 9, UNTANGLE: 10 };
 export const WHY = ['destroyed', 'ring-out', 'turtled', 'glitch', 'withdrawn'];
 export const FAULTS = ['ok', 'OutOfTime', 'Capacity', 'Division', 'Overflow', 'Bounds', 'Unwrap', 'Fail', 'Cancelled'];
-export const KIND = { CORE: 0, LIGHT: 1, WEDGE: 2, HEAVY: 3, WHEEL: 4, RAM: 5, FLIPPER: 6, EMP: 7, DRUM: 8, BAR: 9, RADAR: 10, SCRAP: 255 };
-export const KIND_NAMES = ['Core', 'LightFrame', 'Wedge', 'HeavySteel', 'GripWheel', 'Ram', 'Flipper', 'EmpPulse', 'VerticalDrum', 'HorizontalBar', 'Radar'];
+export const KIND = { CORE: 0, LIGHT: 1, WEDGE: 2, HEAVY: 3, WHEEL: 4, RAM: 5, FLIPPER: 6, EMP: 7, DRUM: 8, BAR: 9, RADAR: 10, AXE: 11, SCRAP: 255 };
+export const KIND_NAMES = ['Core', 'LightFrame', 'Wedge', 'HeavySteel', 'GripWheel', 'Ram', 'Flipper', 'EmpPulse', 'VerticalDrum', 'HorizontalBar', 'Radar', 'Axe'];
 export const FLAG = { HUMAN: 1, AUTO: 2, STALLED: 4, BROWNED: 8, ON_PAD: 16, EMP: 32, ZAP: 64, TURTLE: 128 };
 
 export const hello = () => new Uint8Array([HELLO, 66, 82, 1]);
