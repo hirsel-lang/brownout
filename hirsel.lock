@@ -14,7 +14,7 @@ edges = []
 [[package]]
 id = "brownout@1"
 source = "member:."
-edges = ["bar@1", "botapi@1", "drum@1", "flipper@1", "gremlin_div@1", "gremlin_loop@1", "gremlin_oom@1", "plow@1", "std@1", "wedge@1"]
+edges = ["bar@1", "botapi@1", "drum@1", "flipper@1", "gremlin_div@1", "gremlin_loop@1", "gremlin_oom@1", "mcp@1", "plow@1", "std@1", "wedge@1"]
 
 [[package]]
 id = "drum@1"
@@ -40,6 +40,11 @@ edges = ["botapi@1"]
 id = "gremlin_oom@1"
 source = "member:bots/gremlin_oom"
 edges = ["botapi@1"]
+
+[[package]]
+id = "mcp@1"
+source = "member:vendor/mcp"
+edges = ["std@1"]
 
 [[package]]
 id = "plow@1"

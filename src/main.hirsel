@@ -1,24 +1,37 @@
 // Brownout server and command line.
 //
-//   brownout [serve] [--listen ip:port] [--bots N]   the arena, its web client and /hirsel
+//   brownout [serve] [--listen ip:port] [--bots N] [--work-dir DIR]
+//                                                    the arena, its web client, /hirsel and /mcp
 //   brownout drill [name]                            run the deterministic drills
 //   brownout bench [--bots N] [--ticks N]            time the arena tick
 //   brownout check <blueprint.json> [brain.hirsel]   blueprint and ECU source checker
 //
-// One task owns the arena and steps it at 60 Hz. Each connection is a task
-// pair (reader and writer) that talks to the arena task over channels, so a
-// slow or hostile client can only fill its own eight-message queue.
+// One listener serves everything: the static site, the WebSocket on /hirsel
+// and MCP on /mcp. One task owns the arena and steps it at 60 Hz. A browser
+// connection is a task pair (reader and writer) that talks to the arena task
+// over channels, so a slow or hostile client can only fill its own queue.
+//
+// Custom bots need two things the plain entry does not have: an Exec profile
+// that pins the `hirsel` binary (entry `main_exec`), and `--work-dir`, a
+// directory inside the granted one where Brain-Packs are generated. Without
+// either, the premades, the arena and the static MCP checks still work.
 
 const TICK_NS: u64 = 16666667
 const RING: u64 = 600
+const STREAM_BYTES: u64 = 1048576
+const FRAME_MAX: u64 = 262144
 
 type Blob: shareable + send { b: Bytes }
 type Out: send = Shared(Arc[Blob]) | Own(Bytes)
-type ClientMsg: send = Join(u32, Sender[Out]) | Leave(u32) | Input(u32, i8, i8, u8) | Spawn(u32, u8) | Auto(u32, bool) | Select(u32, u16) | Despawn(u32)
+type ClientMsg: send = Join(Sender[Out], Sender[u32]) | Leave(u32) | Input(u32, i8, i8, u8) | Spawn(u32, u8) | Auto(u32, bool) | Select(u32, u16) | Despawn(u32) | Token(u32, String)
 
-type Client { id: u32, tx: Sender[Out], alive: bool, selected: u16 }
+/// `owed` holds frames a client must not miss (a new design, its own READY);
+/// they go out in order before any further snapshot.
+type Client { id: u32, tx: Sender[Out], alive: bool, selected: u16, token: String, owed: List[Bytes], owed_at: u64 }
 
-type WorldArgs: send { rx: Receiver[ClientMsg], clock: Clock, root: Dir, floor: u64, up: Sender[()], out: Stdout }
+type Lobby { clients: List[Client], next: u32 }
+
+type WorldArgs: send { rx: Receiver[ClientMsg], mcp: Receiver[mcp_api.ToWorld], clock: Clock, root: Dir, floor: u64, out: Stdout }
 
 fn say(out: Stdout, s: String) waits {
     let mut line = string.from(s)
@@ -45,15 +58,19 @@ fn measure(ring: List[u32], n: u64, hz10: u16) -> wire.Metrics {
     wire.Metrics(hz10: hz10, p50: sorted[n / 2], p99: sorted[n * 99 / 100], max: sorted[n - 1])
 }
 
-fn apply(mut w: arena.World, mut clients: List[Client], take msg: ClientMsg) {
+fn apply(mut w: arena.World, mut live: mcp_api.Live, mut lobby: Lobby, take msg: ClientMsg) {
     match take msg {
-        Join(id, take tx) => {
+        Join(take tx, take named) => {
+            let id = lobby.next
+            lobby.next = int.wrapping_add(lobby.next, 1)
+            if lobby.next == 0 { lobby.next = 1 }
+            let _ = channel.try_send(named, id)
             let _ = channel.try_send(tx, Own(wire.welcome(w, id)))
-            list.push(mut clients, Client(id: id, tx: take tx, alive: true, selected: arena.NOBODY))
+            list.push(mut lobby.clients, Client(id: id, tx: take tx, alive: true, selected: arena.NOBODY, token: string.new(), owed: list.new(), owed_at: 0))
         },
         Leave(id) => {
             arena.orphan(mut w, id)
-            for i in 0 .. list.len(clients) { if clients[i].id == id { clients[i].alive = false } }
+            for i in 0 .. list.len(lobby.clients) { if lobby.clients[i].id == id { lobby.clients[i].alive = false } }
         },
         Input(id, throttle, turn, buttons) => {
             if let Some(slot) = arena.bot_of(w, id) {
@@ -62,8 +79,11 @@ fn apply(mut w: arena.World, mut clients: List[Client], take msg: ClientMsg) {
         },
         Spawn(id, design) => {
             let d: u64 = int.widen(design)
-            if d < roster.PREMADES {
-                if let Some(old) = arena.bot_of(w, id) { arena.scrap(mut w, old, arena.WITHDRAWN) }
+            if d < list.len(w.designs) {
+                if let Some(old) = arena.bot_of(w, id) {
+                    mcp_api.fallen(w, mut live, old, arena.WITHDRAWN)
+                    arena.scrap(mut w, old, arena.WITHDRAWN)
+                }
                 if let Some(slot) = arena.spawn(mut w, d, id) { arena.set_auto(mut w, slot, id, false) }
             }
         },
@@ -71,11 +91,44 @@ fn apply(mut w: arena.World, mut clients: List[Client], take msg: ClientMsg) {
             if let Some(slot) = arena.bot_of(w, id) { arena.set_auto(mut w, slot, id, on) }
         },
         Select(id, slot) => {
-            for i in 0 .. list.len(clients) { if clients[i].id == id { clients[i].selected = slot } }
+            for i in 0 .. list.len(lobby.clients) { if lobby.clients[i].id == id { lobby.clients[i].selected = slot } }
         },
         Despawn(id) => {
-            if let Some(slot) = arena.bot_of(w, id) { arena.scrap(mut w, slot, arena.WITHDRAWN) }
+            if let Some(slot) = arena.bot_of(w, id) {
+                mcp_api.fallen(w, mut live, slot, arena.WITHDRAWN)
+                arena.scrap(mut w, slot, arena.WITHDRAWN)
+            }
         },
+        Token(id, take token) => {
+            for i in 0 .. list.len(lobby.clients) { if lobby.clients[i].id == id { lobby.clients[i].token = string.from(token) } }
+        },
+    }
+}
+
+/// Sends what each client is owed, in order, as far as its queue allows.
+fn settle(mut clients: List[Client]) {
+    for i in 0 .. list.len(clients) {
+        while clients[i].alive && clients[i].owed_at < list.len(clients[i].owed) {
+            let frame = std.http.copy_bytes(clients[i].owed[clients[i].owed_at])
+            match channel.try_send(clients[i].tx, Own(take frame)) {
+                Ok(()) => { clients[i].owed_at += 1 },
+                Error(Full(_)) => break,
+                Error(Closed(_)) => { clients[i].alive = false },
+            }
+        }
+        if clients[i].owed_at > 0 && clients[i].owed_at == list.len(clients[i].owed) {
+            list.clear(mut clients[i].owed)
+            clients[i].owed_at = 0
+        }
+    }
+}
+
+/// A design just went live: DESIGN to everyone, READY to its owner's browsers.
+fn announce(w: arena.World, mut clients: List[Client], landed: mcp_api.Landed) {
+    let frame = wire.design(w, landed.id)
+    for i in 0 .. list.len(clients) {
+        list.push(mut clients[i].owed, std.http.copy_bytes(frame))
+        if clients[i].token == landed.token { list.push(mut clients[i].owed, wire.ready(landed.id, landed.name)) }
     }
 }
 
@@ -86,7 +139,7 @@ fn broadcast(w: arena.World, mut clients: List[Client], m: wire.Metrics) {
     let mut i: u64 = 0
     while i < list.len(clients) {
         let mut gone = !clients[i].alive
-        if !gone {
+        if !gone && list.len(clients[i].owed) == 0 {
             match channel.try_send(clients[i].tx, Shared(arc.share(blob))) {
                 Ok(()) => {
                     let id = clients[i].id
@@ -108,9 +161,19 @@ fn broadcast(w: arena.World, mut clients: List[Client], m: wire.Metrics) {
     }
 }
 
+/// The live arena holds the five premades; deployed designs follow them.
+fn live_world(root: Dir) -> Result[arena.World, String] waits {
+    let roster.Roster(designs: take all, brain_of: take codes) = roster.load(root)?
+    let mut designs = take all
+    let mut brain_of = take codes
+    list.truncate(mut designs, roster.PREMADES)
+    list.truncate(mut brain_of, roster.PREMADES)
+    Ok(arena.new(take designs, take brain_of, 2026))
+}
+
 fn world_loop(take wa: WorldArgs) -> () waits {
-    let WorldArgs(rx: take rx, clock: clock, root: root, floor: floor, up: take up, out: out) = take wa
-    let mut w = match roster.arena(root, 2026) {
+    let WorldArgs(rx: take rx, mcp: take asks, clock, root, floor, out) = take wa
+    let mut w = match live_world(root) {
         Ok(take w) => take w,
         Error(take e) => { say(out, e); return },
     }
@@ -118,7 +181,8 @@ fn world_loop(take wa: WorldArgs) -> () waits {
     for i in 0u64 .. roster.PREMADES { list.push(mut w.roster, int.truncate(i)) }
     for i in 0 .. floor { let _ = arena.spawn(mut w, i % roster.PREMADES, 0) }
     list.clear(mut w.events)
-    let mut clients: List[Client] = list.new()
+    let mut live = mcp_api.new()
+    let mut lobby = Lobby(clients: list.new(), next: 1)
     let mut ring: List[u32] = list.new()
     list.fill(mut ring, RING, 0)
     let mut metrics = wire.Metrics(hz10: 600, p50: 0, p99: 0, max: 0)
@@ -132,13 +196,24 @@ fn world_loop(take wa: WorldArgs) -> () waits {
         next_ns = next_ns + TICK_NS
         loop {
             match channel.try_receive(rx) {
-                Ok(take msg) => apply(mut w, mut clients, take msg),
+                Ok(take msg) => apply(mut w, mut live, mut lobby, take msg),
                 Error(_) => break,
             }
         }
+        loop {
+            match channel.try_receive(asks) {
+                Ok(take m) => {
+                    if let Some(take landed) = mcp_api.handle(mut w, mut live, take m) { announce(w, mut lobby.clients, landed) }
+                },
+                Error(_) => break,
+            }
+        }
+        // Whatever the Brain-Packs have answered goes in; the step never waits.
+        mcp_api.pump(mut w, mut live)
         let t0 = host.mono_ns(clock)
         arena.step(mut w)
         let t1 = host.mono_ns(clock)
+        mcp_api.offer(mut w, mut live)
         ring[w.tick % RING] = us32(t1 - t0)
         if w.tick % 60 == 0 {
             let span = t1 - second_ns
@@ -147,21 +222,22 @@ fn world_loop(take wa: WorldArgs) -> () waits {
             let n = if w.tick < RING { w.tick } else { RING }
             metrics = measure(ring, n, if hz10 > 65535 { 65535 } else { int.truncate(hz10) })
         }
+        settle(mut lobby.clients)
         if w.tick % 3 == 0 {
-            if list.len(clients) > 0 { broadcast(w, mut clients, metrics) }
+            if list.len(lobby.clients) > 0 { broadcast(w, mut lobby.clients, metrics) }
             list.clear(mut w.events)
+            mcp_api.cleared(mut live)
         }
     }
-    let _ = channel.try_send(up, ())
 }
+
+// ---------------------------------------------------------------- static site
+
+type Site = mcp.server.Endpoint[mcp_api.Ctx]
 
 fn eq(path: Bytes, s: String) -> bool { path == string.as_bytes(s) }
 
-fn asset(name: String, ct: String) -> Option[std.wsock.Asset] {
-    Some(std.wsock.Asset(name: string.from(name), content_type: string.from(ct)))
-}
-
-fn bot_file(path: Bytes, prefix: String, suffix: String, file: String, ct: String) -> Option[std.wsock.Asset] {
+fn bot_file(path: Bytes, prefix: String, suffix: String, file: String, ct: String) -> Option[(String, String)] {
     for i in 0 .. roster.COUNT {
         let mut want = string.from(prefix)
         string.push(mut want, roster.dir_name(i))
@@ -170,28 +246,134 @@ fn bot_file(path: Bytes, prefix: String, suffix: String, file: String, ct: Strin
             let mut name = string.from("bots/")
             string.push(mut name, roster.dir_name(i))
             string.push(mut name, file)
-            return Some(std.wsock.Asset(name: take name, content_type: string.from(ct)))
+            return Some((take name, string.from(ct)))
         }
     }
     None
 }
 
 /// The fixed map from URL paths to files under the granted directory.
-fn web_asset(path: Bytes) -> Option[std.wsock.Asset] {
+fn web_asset(path: Bytes) -> Option[(String, String)] {
     let js = "text/javascript; charset=utf-8"
     let plain = "text/plain; charset=utf-8"
-    if eq(path, "/") || eq(path, "/index.html") { return asset("web/index.html", "text/html; charset=utf-8") }
-    if eq(path, "/app.js") { return asset("web/app.js", js) }
-    if eq(path, "/wire.js") { return asset("web/wire.js", js) }
-    if eq(path, "/style.css") { return asset("web/style.css", "text/css; charset=utf-8") }
-    if eq(path, "/vendor/three.module.min.js") { return asset("web/vendor/three.module.min.js", js) }
-    if eq(path, "/vendor/three.core.min.js") { return asset("web/vendor/three.core.min.js", js) }
-    if eq(path, "/abi.hirsel") { return asset("botapi/abi.hirsel", plain) }
+    if eq(path, "/") || eq(path, "/index.html") { return Some((string.from("web/index.html"), string.from("text/html; charset=utf-8"))) }
+    if eq(path, "/app.js") { return Some((string.from("web/app.js"), string.from(js))) }
+    if eq(path, "/wire.js") { return Some((string.from("web/wire.js"), string.from(js))) }
+    if eq(path, "/style.css") { return Some((string.from("web/style.css"), string.from("text/css; charset=utf-8"))) }
+    if eq(path, "/vendor/three.module.min.js") { return Some((string.from("web/vendor/three.module.min.js"), string.from(js))) }
+    if eq(path, "/vendor/three.core.min.js") { return Some((string.from("web/vendor/three.core.min.js"), string.from(js))) }
+    if eq(path, "/abi.hirsel") { return Some((string.from("botapi/abi.hirsel"), string.from(plain))) }
     if let Some(take a) = bot_file(path, "/src/", ".hirsel", "/brain.hirsel", plain) { return Some(take a) }
     bot_file(path, "/blueprint/", ".json", "/blueprint.json", "application/json")
 }
 
-type ReadArgs: send { id: u32, reader: std.wsock.Reader, world: Sender[ClientMsg], pong: Sender[std.websocket.Control], clock: Clock }
+/// `/custom/custom_<id>.hirsel` or `.json`: the file under the work directory.
+fn custom_asset(path: Bytes) -> Option[(String, String)] {
+    let lead = string.as_bytes("/custom/custom_")
+    let n = list.len(path)
+    let m = list.len(lead)
+    if n <= m { return None }
+    for i in 0 .. m { if path[i] != lead[i] { return None } }
+    let mut at = m
+    while at < n && path[at] >= 48 && path[at] <= 57 { at += 1 }
+    if at == m || at - m > 3 { return None }
+    let mut id: u64 = 0
+    for i in m .. at {
+        let digit: u64 = int.widen(path[i] - 48)
+        id = id * 10 + digit
+    }
+    let mut name = string.from("custom/custom_")
+    string.push_u64(mut name, id)
+    let rest = list.slice(path, at, n)
+    if rest == string.as_bytes(".hirsel") {
+        string.push(mut name, ".hirsel")
+        return Some((take name, string.from("text/plain; charset=utf-8")))
+    }
+    if rest == string.as_bytes(".json") {
+        string.push(mut name, ".json")
+        return Some((take name, string.from("application/json")))
+    }
+    None
+}
+
+fn raw(s: String) -> Bytes { std.http.copy_bytes(string.as_bytes(s)) }
+
+fn plain_reply(status: u16, text: String) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = std.http.response(status, raw(text), false)?
+    std.http.content_type(mut reply, TextPlain)?
+    Ok(Reply(take reply))
+}
+
+fn file_reply(dir: Dir, name: String, ct: String, cache: String) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let body = match std.file.read(dir, name) {
+        Ok(take b) => take b,
+        Error(_) => return plain_reply(404, "not found\n"),
+    }
+    let mut reply = std.http.response(200, take body, false)?
+    std.http.header(mut reply, raw("content-type"), raw(ct))?
+    std.http.header(mut reply, raw("cache-control"), raw(cache))?
+    Ok(Reply(take reply))
+}
+
+fn site_route(req: std.http.Request, scratch: Region, mut responder: std.http.Responder, site: Site) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let ctx = mcp.server.app(site)
+    let path = std.http.path(req)
+    if let Some((name, ct)) = web_asset(path) { return file_reply(ctx.root, name, ct, "no-cache") }
+    if let Some((name, ct)) = custom_asset(path) {
+        if let Some(work) = ctx.work { return file_reply(work, name, ct, "no-store") }
+    }
+    plain_reply(404, "not found\n")
+}
+
+// ---------------------------------------------------------------- /hirsel
+
+type WsSeed: codec + send { key: Bytes, named: bool }
+
+type Link: send { world: Sender[ClientMsg] }
+
+fn offers(list_field: Bytes, want: String) -> bool {
+    let w = string.as_bytes(want)
+    let n = list.len(list_field)
+    let m = list.len(w)
+    let mut at: u64 = 0
+    while at < n {
+        while at < n && (list_field[at] == 32 || list_field[at] == 44 || list_field[at] == 9) { at += 1 }
+        let mut end = at
+        while end < n && list_field[end] != 44 && list_field[end] != 32 && list_field[end] != 9 { end += 1 }
+        if end - at == m && list.slice(list_field, at, end) == w { return true }
+        at = end
+    }
+    false
+}
+
+fn ws_route(req: std.http.Request, scratch: Region, mut responder: std.http.Responder, site: Site) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let Some(key) = std.http.field(req, b"sec-websocket-key") else { return plain_reply(400, "this is a WebSocket endpoint\n") }
+    let named = match std.http.field(req, b"sec-websocket-protocol") {
+        Some(offered) => {
+            if !offers(offered, "hirsel.4") { return plain_reply(400, "this endpoint speaks the hirsel.4 subprotocol\n") }
+            true
+        },
+        None => false,
+    }
+    Ok(Stream(std.stream.spec_managed(req, WsSeed(key: std.http.copy_bytes(key), named))?))
+}
+
+fn send_all(mut w: WriteHalf, head: Bytes, body: Bytes, until: Until) -> bool waits {
+    let mut a: u64 = 0
+    let mut b: u64 = 0
+    while a < list.len(head) || b < list.len(body) {
+        match host.send_pair(mut w, list.slice(head, a, list.len(head)), list.slice(body, b, list.len(body)), until) {
+            Ok(n) => {
+                let left = list.len(head) - a
+                if n <= left { a += n } else { a = list.len(head); b += n - left }
+            },
+            Error(_) => return false,
+        }
+    }
+    true
+}
+
+type ReadArgs: send { reader: ReadHalf, world: Sender[ClientMsg], out: Sender[Out], pong: Sender[std.websocket.Control], clock: Clock }
 
 fn s8(b: u8) -> i8 { int.truncate(b) }
 
@@ -204,113 +386,120 @@ fn decode(id: u32, b: Bytes) -> Option[ClientMsg] {
     if k == wire.AUTO && n >= 2 { return Some(Auto(id, b[1] != 0)) }
     if k == wire.SELECT && n >= 3 { return Some(Select(id, list.word_le(b, 1))) }
     if k == wire.DESPAWN { return Some(Despawn(id)) }
+    if k == wire.TOKEN {
+        if let Some(take token) = wire.token_of(b) { return Some(Token(id, take token)) }
+    }
     None
 }
 
+/// Reads one client. The first binary message must be the application Hello
+/// [1, 'B', 'R', version]; only then does the client join the arena.
 fn read_loop(take a: ReadArgs) -> () waits {
-    let ReadArgs(id: id, reader: take r0, world: take world, pong: take pong, clock: clock) = take a
+    let ReadArgs(reader: take r0, world: take world, out: take out0, pong: take pong, clock) = take a
     let mut reader = take r0
-    loop {
-        let deadline = At(clock, host.mono_ns(clock) + 20000000000)
-        match std.wsock.read(mut reader, deadline) {
-            Ok(take ev) => match take ev {
+    let mut outs: List[Sender[Out]] = list.new()
+    list.push(mut outs, take out0)
+    let mut decoder = std.websocket.decoder(Server, 4096)
+    let mut buf: Bytes = list.with_capacity(4096)
+    let mut id: u32 = 0
+    let hello_by = host.mono_ns(clock) + 10000000000
+    let mut ended = false
+    while !ended {
+        list.clear(mut buf)
+        let until = if id == 0 { At(clock, hello_by) } else { At(clock, host.mono_ns(clock) + 20000000000) }
+        match host.recv_bounded(mut reader, mut buf, 4096, until) {
+            Ok(n) => { if n == 0 { break } },
+            Error(_) => break,
+        }
+        let mut at: u64 = 0
+        loop {
+            match std.websocket.next(mut decoder, buf, mut at) {
+                Need => break,
                 Message(take b) => {
-                    if let Some(take m) = decode(id, b) { let _ = channel.try_send(world, take m) }
+                    if id != 0 {
+                        if let Some(take m) = decode(id, b) { let _ = channel.try_send(world, take m) }
+                    } else {
+                        if !(list.len(b) >= 4 && b[0] == wire.HELLO && b[1] == 66 && b[2] == 82 && b[3] == wire.VERSION) { ended = true; break }
+                        let Some(take tx) = list.pop(mut outs) else { ended = true; break }
+                        let (ntx, nrx): (Sender[u32], Receiver[u32]) = channel.new(1)
+                        let joined: Result[(), SendError[ClientMsg]] = channel.try_send(world, Join(take tx, take ntx))
+                        if let Error(_) = joined { ended = true; break }
+                        match channel.receive_until(nrx, At(clock, host.mono_ns(clock) + 5000000000)) {
+                            Ok(given) => { id = given },
+                            Error(_) => { ended = true; break },
+                        }
+                    }
                 },
                 Ping(take c) => { let _ = channel.try_send(pong, take c) },
-                Closed(_) => break,
-                Ended => break,
-                Reject(_) => break,
-                _ => {},
-            },
-            Error(_) => break,
+                Pong(_) => {},
+                Text(_) => {},
+                _ => { ended = true; break },
+            }
         }
     }
-    let _ = channel.try_send(world, Leave(id))
+    if id != 0 { let _ = channel.try_send(world, Leave(id)) }
 }
 
-type ConnArgs: send { id: u32, socket: Socket, peer: Ip, slot: std.wsock.Pending, site: Dir, clock: Clock, tasks: Tasks, config: std.wsock.Config, world: Sender[ClientMsg], done: Sender[u32] }
-
-fn serve_conn(take ca: ConnArgs) -> () waits {
-    let ConnArgs(id: id, socket: take sock, peer: peer, slot: take slot, site: site_dir, clock: clock, tasks: tasks, config: config, world: take world, done: take done) = take ca
-    converse(id, take sock, peer, take slot, site_dir, clock, tasks, config, take world)
-    let _ = channel.try_send(done, id)
-}
-
-fn converse(id: u32, take sock: Socket, peer: Ip, take slot: std.wsock.Pending, site_dir: Dir, clock: Clock, tasks: Tasks, config: std.wsock.Config, take world: Sender[ClientMsg]) waits {
-    let now = host.mono_ns(clock)
-    let site = Some(std.wsock.Site(dir: site_dir, find: web_asset))
-    let up = match std.wsock.server_with_site(take sock, take slot, peer, list.new(), config, clock, now, site,
-        scoped fn(_p: Bytes) -> Result[Option[(bool, String)], Capacity] { Ok(None) },
-        scoped fn(_ip: Ip) -> bool { true }) {
-        Ok(take u) => take u,
+fn ws_drive(take work: std.stream.Work, take link: Link) waits {
+    let std.stream.Work(transport: take t, tasks, control: _) = take work
+    let std.stream.Transfer(reader: take reader, writer: take w0, offer: take offer, buffered, clock, ..) = take t
+    let mut writer = take w0
+    let decoded: Result[WsSeed, std.codec.DecodeError] = std.stream.managed_state(offer.block, offer.state_at)
+    let seed: WsSeed = match take decoded {
+        Ok(take s) => take s,
         Error(_) => return,
     }
-    let Some(take upgraded) = take up else { return }
-    let std.wsock.Upgraded(reader: take reader0, writer: take writer0, pending: take pend, ..) = take upgraded
-    let mut reader = take reader0
-    // Application Hello: the first binary message must be [1, 'B', 'R', version].
-    let hello_by = At(clock, host.mono_ns(clock) + 10000000000)
-    let mut ok = false
-    loop {
-        match std.wsock.read(mut reader, hello_by) {
-            Ok(take ev) => match take ev {
-                Message(take b) => { ok = list.len(b) >= 4 && b[0] == wire.HELLO && b[1] == 66 && b[2] == 82 && b[3] == wire.VERSION; break },
-                Ping(_) => {},
-                Pong(_) => {},
-                Need => {},
-                _ => break,
-            },
-            Error(_) => break,
-        }
-    }
-    if !ok { return }
-    std.wsock.hello_accepted(take pend)
+    if buffered != 0 { return }
+    let mut head = raw("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    if seed.named { let _ = list.append(mut head, string.as_bytes("Sec-WebSocket-Protocol: hirsel.4\r\n")) }
+    let _ = list.append(mut head, string.as_bytes("Sec-WebSocket-Accept: "))
+    let _ = list.append(mut head, std.websocket.accept(seed.key))
+    let _ = list.append(mut head, string.as_bytes("\r\n\r\n"))
+    let none: Bytes = list.new()
+    if !send_all(mut writer, head, none, At(clock, host.mono_ns(clock) + 5000000000)) { return }
     let (otx, orx): (Sender[Out], Receiver[Out]) = channel.new(16)
     let (ptx, prx): (Sender[std.websocket.Control], Receiver[std.websocket.Control]) = channel.new(4)
-    let _ = channel.try_send(world, Join(id, take otx))
-    let mut rtask = task.spawn(tasks, bytes 1048576, ReadArgs(id: id, reader: take reader, world: channel.sender(world), pong: take ptx, clock: clock), read_loop)
-    let mut writer = take writer0
+    let mut rtask = task.spawn(tasks, bytes 65536, ReadArgs(reader: take reader, world: channel.sender(link.world), out: take otx, pong: take ptx, clock), read_loop)
+    let encoder = std.websocket.encoder(Server, FRAME_MAX)
+    let mut fh: Bytes = list.with_capacity(16)
     let mut failed = false
-    match std.wsock.outbound(Server, config, None) {
-        Ok(take ob) => {
-            let mut outbound = take ob
-            while !failed {
-                while let Ok(take c) = channel.try_receive(prx) { std.wsock.pong(mut writer, take c) }
-                let enc = match channel.receive(orx) {
-                    Ok(take o) => match take o {
-                        Shared(take blob) => std.wsock.encode(mut outbound, true, 2u8, blob.b),
-                        Own(take b) => std.wsock.encode(mut outbound, true, 2u8, b),
-                    },
-                    Error(_) => break,
-                }
-                let frame = match take enc { Ok(take f) => take f, Error(_) => break }
-                if let Error(_) = std.wsock.stage(mut writer, take frame) { break }
-                let dl = At(clock, host.mono_ns(clock) + 5000000000)
-                let mut done = false
-                while !done {
-                    match std.wsock.flush(mut writer, mut outbound, dl) {
-                        Ok(idle) => { done = idle },
-                        Error(_) => { failed = true; break },
-                    }
-                }
-            }
-        },
-        Error(_) => {},
+    while !failed {
+        // The reader ends, the arena drops this client's queue, and this ends.
+        let Ok(take o) = channel.receive(orx) else { break }
+        while let Ok(take c) = channel.try_receive(prx) {
+            let mut body: Bytes = list.new()
+            std.websocket.control(c, mut body)
+            list.clear(mut fh)
+            list.push(mut fh, 0x8Au8)
+            list.push(mut fh, int.truncate(list.len(body)))
+            if !send_all(mut writer, fh, body, At(clock, host.mono_ns(clock) + 5000000000)) { failed = true }
+        }
+        if failed { break }
+        list.clear(mut fh)
+        let sent = match take o {
+            Shared(take blob) => match std.websocket.binary_head(encoder, list.len(blob.b), mut fh) {
+                Ok(()) => send_all(mut writer, fh, blob.b, At(clock, host.mono_ns(clock) + 5000000000)),
+                Error(_) => false,
+            },
+            Own(take b) => match std.websocket.binary_head(encoder, list.len(b), mut fh) {
+                Ok(()) => send_all(mut writer, fh, b, At(clock, host.mono_ns(clock) + 5000000000)),
+                Error(_) => false,
+            },
+        }
+        if !sent { failed = true }
     }
-    let _ = channel.try_send(world, Leave(id))
     task.cancel(mut rtask)
     let _ = task.join(take rtask)
 }
 
-type Opts { words: List[String], addr: Addr, bots: u64, ticks: u64 }
+type Opts { words: List[String], addr: Addr, bots: u64, ticks: u64, work: String }
 
 fn number(s: String, fallback: u64) -> u64 {
     match std.int.parse_uint(s, 10) { Ok(n) => n, Error(_) => fallback }
 }
 
 fn options(a: Args) -> Opts {
-    let mut o = Opts(words: list.new(), addr: Addr(ip: V4(0x7f000001), port: 8097), bots: 60, ticks: 600)
+    let mut o = Opts(words: list.new(), addr: Addr(ip: V4(0x7f000001), port: 8097), bots: 60, ticks: 600, work: string.new())
     let n = args.len(a)
     let mut i: u64 = 0
     while i < n {
@@ -326,6 +515,7 @@ fn options(a: Args) -> Opts {
             }
             if k == "--bots" { o.bots = number(v, 60) }
             if k == "--ticks" { o.ticks = number(v, 600) }
+            if k == "--work-dir" { o.work = string.from(v) }
             i += 2
         } else {
             list.push(mut o.words, string.from(k))
@@ -416,71 +606,90 @@ fn check_files(root: Dir, out: Stdout, blueprint: String, brain: Option[String])
     ok
 }
 
-type Conn { id: u32, h: Task[()] }
+fn nothing(site: Site) {}
+fn never(unit: ()) -> bool { false }
+fn retire(take unit: ()) {}
 
-fn serve(net: Net, root: Dir, clock: Clock, tasks: Tasks, out: Stdout, o: Opts) -> Result[(), Exit] waits {
+fn mcp_server() -> mcp.server.Server[mcp_api.Ctx] {
+    mcp.server.Server(identity: mcp.rpc.Identity(name: string.from("brownout"), version: string.from("2")), origins: list.new(), tools: Fixed(list.new()), direct: mcp_api.tools(), resources: list.new(), event_max: 262144, producer_bytes: STREAM_BYTES, producer_steps: 100000000)
+}
+
+/// Opens the work directory and empties what an earlier run left in it.
+fn open_work(root: Dir, path: String) -> Option[Dir] waits {
+    let _ = host.mkdir(root, path)
+    let Ok(work) = host.open_dir(root, path) else { return None }
+    for name in ["packs", "jobs", "custom"] {
+        let _ = host.remove_tree(work, name)
+        if let Error(_) = host.mkdir(work, name) { return None }
+    }
+    let _ = host.mkdir(work, "run")
+    Some(work)
+}
+
+fn serve(net: Net, root: Dir, clock: Clock, tasks: Tasks, random: Random, e: Option[Exec], out: Stdout, o: Opts) -> Result[(), Exit] waits {
     let (l0, at) = match host.listen(net, o.addr, 128) {
         Ok(take p) => take p,
         Error(_) => { say(out, "brownout: cannot listen on that address"); return Error(Exit(status: 1)) },
     }
-    let mut listener = take l0
-    let mut cfg = std.wsock.defaults()
-    cfg.max_frame = 262144
-    let pool = match std.wsock.pending(cfg) { Ok(take p) => take p, Error(_) => return Error(Exit(status: 1)) }
+    // Only the server that holds the port may empty the work directory.
+    let mut work: Option[Dir] = None
+    if string.byte_len(o.work) > 0 {
+        work = open_work(root, o.work)
+        if let None = work {
+            say(out, "brownout: --work-dir must name a writable directory inside the granted one")
+            return Error(Exit(status: 1))
+        }
+    }
+    let mut listeners: List[Listener] = list.new()
+    list.push(mut listeners, take l0)
+    let site = host.read_only(root)
     let (wtx, wrx): (Sender[ClientMsg], Receiver[ClientMsg]) = channel.new(1024)
-    let (uptx, uprx): (Sender[()], Receiver[()]) = channel.new(1)
-    let (dtx, drx): (Sender[u32], Receiver[u32]) = channel.new(1024)
-    let world = task.spawn(tasks, bytes 268435456, WorldArgs(rx: take wrx, clock: clock, root: root, floor: o.bots, up: take uptx, out: out), world_loop)
+    let (mtx, mrx): (Sender[mcp_api.ToWorld], Receiver[mcp_api.ToWorld]) = channel.new(64)
+    let (jtx, jrx): (Sender[mcp_api.Job], Receiver[mcp_api.Job]) = channel.new(4)
+    let _world = task.spawn(tasks, bytes 268435456, WorldArgs(rx: take wrx, mcp: take mrx, clock, root: site, floor: o.bots, out), world_loop)
+    let custom = match work { Some(_) => match e { Some(_) => true, None => false }, None => false }
+    let _forge = task.spawn(tasks, bytes 134217728, mcp_api.ForgeArgs(rx: take jrx, world: channel.sender(mtx), clock, tasks, root: site, work: if custom { work } else { None }, exec: if custom { e } else { None }), mcp_api.forge)
+    let (take registry, _owner) = match mcp.sessions.start(tasks, clock, random, 256, 3600000) {
+        Ok(take p) => take p,
+        Error(_) => { say(out, "brownout: cannot start the MCP session registry"); return Error(Exit(status: 1)) },
+    }
+    let endpoint = mcp.server.endpoint(mcp_server(), take registry, mcp_api.Ctx(forge: take jtx, world: take mtx, clock, root: site, work))
+    let mut routes: std.router.Builder[Site] = std.router.builder()
+    for pattern in ["/", "/index.html", "/app.js", "/wire.js", "/style.css", "/abi.hirsel", "/vendor/{file}", "/src/{file}", "/blueprint/{file}", "/custom/{file}"] {
+        if let Error(_) = std.router.add(mut routes, "GET", pattern, std.router.raw(site_route)) { return Error(Exit(status: 1)) }
+    }
+    if let Error(_) = std.router.add_tagged(mut routes, "GET", "/hirsel", 1, std.router.Route(handler: ws_route, body_max: None, upgrade_bytes: None, stream_bytes: Some(STREAM_BYTES), steps: None)) { return Error(Exit(status: 1)) }
+    if let Error(_) = mcp.server.mount(mut routes, "/mcp", 262144, 4 * STREAM_BYTES) { return Error(Exit(status: 1)) }
+    let Ok(take table) = std.router.build(take routes) else { return Error(Exit(status: 1)) }
+    let mut cfg = std.http.defaults()
+    cfg.streams_max = 256
+    cfg.state_max = 256
+    cfg.heartbeat_ms = 1000
+    cfg.lease_ms = 120000
+    cfg.out_cap = 65536
+    cfg.handler_bytes = 4194304
+    cfg.handler_ms = 60000
+    let make: scoped[view] fn() -> std.http.ConnectionPlan[Site, ()] = fn() -> std.http.ConnectionPlan[Site, ()] {
+        std.http.ConnectionPlan(state: mcp.server.connection(endpoint, mcp_api.fork(mcp.server.app(endpoint))), retire: None)
+    }
+    let make_stream: scoped[view] fn() -> Link = fn() -> Link { Link(world: channel.sender(wtx)) }
+    let retired: scoped[view] fn() = fn() {}
     let mut line = string.from("brownout: listening on port ")
     string.push_u64(mut line, int.widen(at.port))
     string.push(mut line, ", ")
     string.push_u64(mut line, o.bots)
     string.push(mut line, " premade bots")
     say(out, line)
-    let site = host.read_only(root)
-    let mut next_id: u32 = 1
-    let mut conns: List[Conn] = list.new()
-    loop {
-        // Reap finished connections so their task handles do not pile up.
-        while let Ok(id) = channel.try_receive(drx) {
-            let mut i: u64 = 0
-            while i < list.len(conns) {
-                if conns[i].id == id {
-                    let last = list.len(conns) - 1
-                    list.swap(mut conns, i, last)
-                    if let Some(take c) = list.pop(mut conns) {
-                        let Conn(h: take h, ..) = take c
-                        let _ = task.join(take h)
-                    }
-                    break
-                }
-                i += 1
-            }
-        }
-        // The arena task holds the only sender; a closed channel means it ended.
-        if let Error(Closed) = channel.try_receive(uprx) { break }
-        let until = At(clock, host.mono_ns(clock) + 500000000)
-        let (take sock, peer) = match host.accept(mut listener, until) { Ok(take p) => take p, Error(_) => continue }
-        let slot = match std.wsock.acquire(pool) { Ok(take s) => take s, Error(_) => continue }
-        let Some(take lease) = take slot else {
-            let _ = std.wsock.refuse_socket(take sock, 503, At(clock, host.mono_ns(clock) + 2000000000))
-            continue
-        }
-        let id = next_id
-        next_id = int.wrapping_add(next_id, 1)
-        if next_id == 0 { next_id = 1 }
-        let conn = task.spawn(tasks, bytes 4194304, ConnArgs(id: id, socket: take sock, peer: peer.ip, slot: take lease, site: site, clock: clock, tasks: tasks, config: cfg, world: channel.sender(wtx), done: channel.sender(dtx)), serve_conn)
-        list.push(mut conns, Conn(id: id, h: take conn))
-    }
-    say(out, "brownout: the arena task ended")
-    let _ = task.join(take world)
+    say(out, if custom { "brownout: custom bots on: MCP check, drill, spar and deploy compile and run Brain-Packs in the work directory" } else { "brownout: custom bots off (no Exec profile or no --work-dir): MCP rules and static check only" })
+    let _ = std.http.serve_with_stream_factory(take listeners, clock, tasks, take cfg, take table, 65536, make, nothing, never, retire, STREAM_BYTES, make_stream, ws_drive, retired, None)
+    say(out, "brownout: the listener ended")
     Error(Exit(status: 1))
 }
 
-pub fn main(net: Net, root: Dir, clock: Clock, tasks: Tasks, argv: Args, out: Stdout) -> Result[(), Exit] waits {
+fn run(net: Net, root: Dir, clock: Clock, tasks: Tasks, random: Random, e: Option[Exec], argv: Args, out: Stdout) -> Result[(), Exit] waits {
     let o = options(argv)
     let cmd = if list.len(o.words) > 0 { string.from(o.words[0]) } else { string.from("serve") }
-    if cmd == "serve" { return serve(net, root, clock, tasks, out, o) }
+    if cmd == "serve" { return serve(net, root, clock, tasks, random, e, out, o) }
     if cmd == "drill" {
         let name = if list.len(o.words) > 1 { string.from(o.words[1]) } else { string.from("all") }
         return if drills(root, out, name) { Ok(()) } else { Error(Exit(status: 1)) }
@@ -488,13 +697,24 @@ pub fn main(net: Net, root: Dir, clock: Clock, tasks: Tasks, argv: Args, out: St
     if cmd == "bench" {
         return match drill.bench(root, clock, o.bots, o.ticks) {
             Ok(b) => { say(out, drill.bench_line(b)); Ok(()) },
-            Error(e) => { say(out, e); Error(Exit(status: 1)) },
+            Error(e2) => { say(out, e2); Error(Exit(status: 1)) },
         }
     }
     if cmd == "check" && list.len(o.words) > 1 {
         let brain = if list.len(o.words) > 2 { Some(string.from(o.words[2])) } else { None }
         return if check_files(root, out, o.words[1], brain) { Ok(()) } else { Error(Exit(status: 1)) }
     }
-    say(out, "usage: brownout [serve] [--listen ip:port] [--bots N] | drill [name] | bench [--bots N] [--ticks N] | check <blueprint.json> [brain.hirsel]")
+    say(out, "usage: brownout [serve] [--listen ip:port] [--bots N] [--work-dir DIR] | drill [name] | bench [--bots N] [--ticks N] | check <blueprint.json> [brain.hirsel]")
     Error(Exit(status: 2))
+}
+
+/// The plain entry: premades, the arena, and the static MCP checks.
+pub fn main(net: Net, root: Dir, clock: Clock, tasks: Tasks, random: Random, argv: Args, out: Stdout) -> Result[(), Exit] waits {
+    run(net, root, clock, tasks, random, None, argv, out)
+}
+
+/// The entry for a server that runs custom bots: `--entry brownout@1/main/main_exec`
+/// with `--grant 'Exec=<profile> hirsel'` (see tools/gen_exec_profile.sh).
+pub fn main_exec(net: Net, root: Dir, clock: Clock, tasks: Tasks, random: Random, e: Exec, argv: Args, out: Stdout) -> Result[(), Exit] waits {
+    run(net, root, clock, tasks, random, Some(e), argv, out)
 }

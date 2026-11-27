@@ -5,16 +5,19 @@
 // Client to server, first byte is the kind:
 //   1 Hello   ['B', 'R', version]
 //   2 Input   [throttle i8, steer i8, buttons u8]      bit 0 action 1, bit 1 action 2
-//   3 Spawn   [design u8]                              one of the premades
+//   3 Spawn   [design u8]                              a premade or a deployed custom design
 //   4 Auto    [on u8]
 //   5 Select  [slot u16]                               whose ECU telemetry to stream
 //   6 Ping
 //   7 Despawn
+//   8 Token   [len u8, token]                          this player's MCP bearer token
 //
 // Server to client:
 //   0x10 Welcome   once, the arena and every design
 //   0x11 Snapshot  20 Hz, shared by all clients
 //   0x12 Own       20 Hz, this client's bot and the selected bot's telemetry
+//   0x13 Design    [id u8, design]  a custom design was deployed or updated
+//   0x14 Ready     [id u8, name]    to the tabs of the player whose deploy it was
 
 pub const VERSION: u8 = 1
 pub const HELLO: u8 = 1
@@ -24,9 +27,12 @@ pub const AUTO: u8 = 4
 pub const SELECT: u8 = 5
 pub const PING: u8 = 6
 pub const DESPAWN: u8 = 7
+pub const TOKEN: u8 = 8
 pub const WELCOME: u8 = 0x10
 pub const SNAPSHOT: u8 = 0x11
 pub const OWN: u8 = 0x12
+pub const DESIGN: u8 = 0x13
+pub const READY: u8 = 0x14
 
 /// Server proof numbers shown in the client's telemetry bar.
 pub type Metrics { hz10: u16, p50: u32, p99: u32, max: u32 }
@@ -62,6 +68,80 @@ fn text(mut b: Bytes, s: String) {
     for i in 0 .. n { list.push(mut b, raw[i]) }
 }
 
+/// A player token: 8 to 64 ASCII letters, digits, dashes and underscores.
+pub fn token_ok(t: Bytes) -> bool {
+    let n = list.len(t)
+    if n < 8 || n > 64 { return false }
+    for i in 0 .. n {
+        let c = t[i]
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 95
+        if !ok { return false }
+    }
+    true
+}
+
+/// The token of a Token message, if it is well formed.
+pub fn token_of(b: Bytes) -> Option[String] {
+    let n = list.len(b)
+    if n < 2 || b[0] != TOKEN { return None }
+    let len: u64 = int.widen(b[1])
+    if n != 2 + len { return None }
+    let mut t: Bytes = list.with_capacity(len)
+    for i in 0 .. len { list.push(mut t, b[2 + i]) }
+    if !token_ok(t) { return None }
+    match string.from_utf8(take t) { Ok(take s) => Some(take s), Error(_) => None }
+}
+
+/// Where a design's files are served: a premade's directory under `/src/` and
+/// `/blueprint/`, or `custom_<id>` under `/custom/`.
+pub fn dir_name(w: arena.World, id: u64) -> String {
+    if w.brain_of[id] != arena.CUSTOM { return roster.dir_name(id) }
+    let mut s = string.from("custom_")
+    string.push_u64(mut s, id)
+    s
+}
+
+/// One design, as it sits in a Welcome and after the [DESIGN, id] prefix.
+fn put_design(mut b: Bytes, w: arena.World, i: u64) {
+    let d = view w.designs[i]
+    let report = parts.check(d)
+    text(mut b, d.name)
+    text(mut b, dir_name(w, i))
+    list.push(mut b, d.chip)
+    list.push(mut b, d.hue)
+    list.push(mut b, u8of(report.cost))
+    ucm(mut b, report.mass * 0.1)
+    list.put_word_le(mut b, u16of(parts.chip_steps(d.chip)))
+    list.push(mut b, u8of(list.len(d.parts)))
+    for k in 0 .. list.len(d.parts) {
+        let p = d.parts[k]
+        list.push(mut b, p.kind)
+        list.push(mut b, p.gx)
+        list.push(mut b, p.gy)
+        list.push(mut b, p.gz)
+        list.push(mut b, p.face)
+    }
+}
+
+/// Design `id` was deployed or updated: it replaces the client's `designs[id]`,
+/// or is appended when `id` is one past its table.
+pub fn design(w: arena.World, id: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(192)
+    list.push(mut b, DESIGN)
+    list.push(mut b, u8of(id))
+    put_design(mut b, w, id)
+    b
+}
+
+/// The deploy of design `id` succeeded, for its player's own tabs.
+pub fn ready(id: u64, name: String) -> Bytes {
+    let mut b: Bytes = list.with_capacity(40)
+    list.push(mut b, READY)
+    list.push(mut b, u8of(id))
+    text(mut b, name)
+    b
+}
+
 pub fn welcome(w: arena.World, client: u32) -> Bytes {
     let mut b: Bytes = list.with_capacity(1024)
     list.push(mut b, WELCOME)
@@ -81,26 +161,7 @@ pub fn welcome(w: arena.World, client: u32) -> Bytes {
     }
     list.push(mut b, u8of(roster.PREMADES))
     list.push(mut b, u8of(list.len(w.designs)))
-    for i in 0 .. list.len(w.designs) {
-        let d = view w.designs[i]
-        let report = parts.check(d)
-        text(mut b, d.name)
-        text(mut b, roster.dir_name(i))
-        list.push(mut b, d.chip)
-        list.push(mut b, d.hue)
-        list.push(mut b, u8of(report.cost))
-        ucm(mut b, report.mass * 0.1)
-        list.put_word_le(mut b, u16of(parts.chip_steps(d.chip)))
-        list.push(mut b, u8of(list.len(d.parts)))
-        for k in 0 .. list.len(d.parts) {
-            let p = d.parts[k]
-            list.push(mut b, p.kind)
-            list.push(mut b, p.gx)
-            list.push(mut b, p.gy)
-            list.push(mut b, p.gz)
-            list.push(mut b, p.face)
-        }
-    }
+    for i in 0 .. list.len(w.designs) { put_design(mut b, w, i) }
     b
 }
 

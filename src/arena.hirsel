@@ -20,6 +20,11 @@ pub const MOAT_SHRINK: f64 = 16.0
 pub const NOBODY: u16 = 0xffff
 pub const SCRAP: u8 = 255
 pub const STALL_TICKS: u32 = 90
+/// The brain code of a custom design. Its ECU is not linked into the arena: it
+/// runs in a Brain-Pack process, asked through `asks` and answered by `answer`.
+pub const CUSTOM: u8 = 255
+/// A custom bot whose pack has been silent this long coasts to a stop.
+const DEAF_TICKS: u64 = 45
 
 pub const KICKER: u8 = 0
 pub const TURNTABLE: u8 = 1
@@ -138,6 +143,9 @@ pub type Bot {
     born: u64
 }
 
+/// One custom bot's 30 Hz brain call, waiting for a Brain-Pack to run it.
+pub type Ask { slot: u16, serial: u32, design: u16, steps: u64, cap: u64, pilot: botapi.abi.Pilot, sense: botapi.abi.Sense }
+
 pub type Debris { live: bool, kind: u8, hue: u8, p: vec.V3, v: vec.V3, turn: f64, rate: f64, life: u32 }
 
 pub type Event { kind: u8, v: u8, a: u16, b: u16, x: i16, y: i16, z: i16, extra: u32 }
@@ -154,6 +162,11 @@ pub type World {
     brain_of: List[u8],
     bots: List[Bot],
     mems: List[brains.Mem],
+    /// Custom bots only: the calls this tick raised, each bot's Memory as its
+    /// pack last returned it, and the tick its pack last answered.
+    asks: List[Ask],
+    cmem: List[Bytes],
+    heard: List[u64],
     debris: List[Debris],
     debris_at: u64,
     events: List[Event],
@@ -293,9 +306,13 @@ pub fn new(take designs: List[parts.Design], take brain_of: List[u8], seed: u64)
     }
     let mut bots: List[Bot] = list.with_capacity(MAX_BOTS)
     let mut mems: List[brains.Mem] = list.with_capacity(MAX_BOTS)
+    let mut cmem: List[Bytes] = list.with_capacity(MAX_BOTS)
+    let mut heard: List[u64] = list.with_capacity(MAX_BOTS)
     for i in 0 .. MAX_BOTS {
         list.push(mut bots, blank_bot())
         list.push(mut mems, brains.boot(brains.IDLE))
+        list.push(mut cmem, list.new())
+        list.push(mut heard, 0)
     }
     let mut debris: List[Debris] = list.with_capacity(MAX_DEBRIS)
     for i in 0 .. MAX_DEBRIS {
@@ -309,7 +326,8 @@ pub fn new(take designs: List[parts.Design], take brain_of: List[u8], seed: u64)
     World(
         tick: 0, rng: std.rand.new(seed, 0x62726f776e6f7574),
         designs: take designs, full: take full, brain_of: take brain_of,
-        bots: take bots, mems: take mems, debris: take debris, debris_at: 0,
+        bots: take bots, mems: take mems, asks: list.new(), cmem: take cmem, heard: take heard,
+        debris: take debris, debris_at: 0,
         events: list.with_capacity(256), hits: list.with_capacity(1024), near: list.with_capacity(1024),
         cell_start: take cell_start, cell_items: take cell_items,
         moat_r: ARENA_R, moat_period: 18000, moat_creep: 3600,
@@ -390,6 +408,8 @@ pub fn spawn_at(mut w: World, design: u64, x: f64, y: f64, yaw: f64, client: u32
     let at = b.p
     w.bots[slot] = b
     w.mems[slot] = brains.boot(w.brain_of[design])
+    list.clear(mut w.cmem[slot])
+    w.heard[slot] = w.tick
     note(mut w, EV_SPAWN, int.truncate(design), id16(slot), NOBODY, at, 0)
     Some(slot)
 }
@@ -670,6 +690,74 @@ fn tidy(c: botapi.abi.Cmd) -> botapi.abi.Cmd {
     out
 }
 
+/// The ECU budget of bot `i` this tick: its chip's, halved by the pad, an EMP
+/// pulse and the Tesla pylon.
+fn ecu_steps(w: World, i: u64) -> u64 {
+    let mut steps = parts.chip_steps(w.bots[i].chip)
+    if w.bots[i].on_pad { steps = steps / 2 }
+    if w.bots[i].emp > 0 { steps = steps / 2 }
+    if w.bots[i].zap > 0 { steps = steps / 2 }
+    steps
+}
+
+/// Raises custom bot `i`'s brain call. Its command stays as it is until the
+/// pack answers; a bot whose pack has gone silent stops driving.
+fn ask(mut w: World, i: u64) {
+    let steps = ecu_steps(w, i)
+    w.bots[i].steps = steps
+    if w.tick > w.heard[i] + DEAF_TICKS { w.bots[i].cmd = botapi.abi.idle() }
+    if list.len(w.asks) >= MAX_BOTS { return }
+    let s = sense(w, i, steps)
+    let chip = w.bots[i].chip
+    list.push(mut w.asks, Ask(slot: id16(i), serial: w.bots[i].serial, design: w.bots[i].design, steps: steps, cap: parts.chip_bytes(chip), pilot: w.bots[i].pilot, sense: s))
+}
+
+/// A Brain-Pack's answer to an `Ask`: the same outcome `think` gives a linked
+/// brain. An answer for a bot that has since died or been replaced is dropped.
+/// On a fault the bot keeps the Memory it had.
+pub fn answer(mut w: World, slot: u64, serial: u32, cmd: botapi.abi.Cmd, fault: u8, site: u64, mem: Bytes) {
+    if slot >= MAX_BOTS || !w.bots[slot].live || w.bots[slot].serial != serial || w.bots[slot].brain != CUSTOM { return }
+    w.heard[slot] = w.tick
+    w.brain_runs += 1
+    if fault != brains.OK {
+        w.bots[slot].stall = STALL_TICKS
+        w.bots[slot].cmd = botapi.abi.idle()
+        w.bots[slot].fault = fault
+        w.bots[slot].fault_site = site
+        w.bots[slot].fault_tick = w.tick
+        w.bots[slot].faults = int.saturating_add(w.bots[slot].faults, 1)
+        w.faults += 1
+        let at = w.bots[slot].p
+        note(mut w, EV_FAULT, fault, id16(slot), NOBODY, at, int.truncate(site))
+    } else {
+        w.bots[slot].cmd = tidy(cmd)
+        list.clear(mut w.cmem[slot])
+        for k in 0 .. list.len(mem) { list.push(mut w.cmem[slot], mem[k]) }
+    }
+}
+
+/// Adds design `id`, or replaces it. Bots built from the design it replaces
+/// are withdrawn first: their parts and Memory belong to the old blueprint.
+/// False when `id` would leave a gap in the table.
+pub fn set_design(mut w: World, id: u64, take d: parts.Design, brain: u8) -> bool {
+    if id > list.len(w.designs) { return false }
+    let lay = parts.layout(d.parts, parts.full_mask(list.len(d.parts)))
+    if id == list.len(w.designs) {
+        list.push(mut w.designs, take d)
+        list.push(mut w.full, lay)
+        list.push(mut w.brain_of, brain)
+        return true
+    }
+    for i in 0 .. MAX_BOTS {
+        let of: u64 = int.widen(w.bots[i].design)
+        if w.bots[i].live && of == id { scrap(mut w, i, WITHDRAWN) }
+    }
+    w.designs[id] = take d
+    w.full[id] = lay
+    w.brain_of[id] = brain
+    true
+}
+
 /// Runs every due ECU. Brains tick at 30 Hz, half the bots on each arena tick.
 fn think(mut w: World) {
     for i in 0 .. MAX_BOTS {
@@ -678,6 +766,10 @@ fn think(mut w: World) {
         if w.bots[i].zap > 0 { w.bots[i].zap -= 1 }
         if w.bots[i].stall > 0 {
             w.bots[i].stall -= 1
+            continue
+        }
+        if w.bots[i].brain == CUSTOM {
+            if w.tick % 2 == 0 { ask(mut w, i) }
             continue
         }
         if (w.tick + i) % 2 != 0 { continue }

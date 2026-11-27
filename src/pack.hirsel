@@ -1,0 +1,824 @@
+// Brain-Packs: where custom ECUs run.
+//
+// A custom bot's brain is Hirsel source the arena has never seen, so it is not
+// linked into the arena. Each shard of up to PACK_BOTS custom designs is a
+// generated pure-Hirsel package in the work directory: the designs' brain
+// packages, the bot ABI, and a small driver. The package runs as its own
+// `hirsel run` process, granted nothing but its two pipes, and the driver
+// calls each brain inside `bound bytes { bound steps { isolate(..) } }`.
+//
+// The arena keeps every bot's Memory, so a pack holds no state: once per 30 Hz
+// brain tick it reads one frame of calls and writes one frame of answers, and
+// it can be replaced between two frames without a bot noticing.
+//
+// A frame is a u32 length and that many bytes. The first byte is its kind:
+// 1 is a brain tick, anything else is echoed back (the readiness ping).
+//
+//   tick    [1, n u8, n * call]
+//   call    slot u8, serial u32, design slot u8, steps u32, bytes u32,
+//           pilot flags u8, throttle f64, steer f64,
+//           tick u64, sense flags u8, 7 f64, parts 24 f64, ready 8 f64,
+//           radar count u8, 8 * (bearing, range, closing, mass f64),
+//           memory length u16, memory
+//   answers [1, n u8, n * answer]
+//   answer  slot u8, serial u32, fault u8, site u64, left f64, right f64,
+//           fire bits u8, spin 8 f64, memory length u16, memory
+//
+// Memory crosses as its codec bytes, which is why `normalize` declares a
+// brain's Memory types `codec`, and why a Memory may not hold an Inline array.
+
+pub const MAX_PACKS: u64 = 8
+pub const PACK_BOTS: u64 = 32
+/// Live custom designs. Each player's token owns one.
+pub const MAX_CUSTOM: u64 = 64
+
+const FRAME_MAX: u64 = 1048576
+const ANSWER: u64 = 97
+
+/// One design's brain in a pack: its slot there and its normalized source.
+pub type Source { slot: u64, brain: String }
+
+// ---------------------------------------------------------------- brain source
+
+type Span { lo: u64, hi: u64 }
+
+fn word_byte(c: u8) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+/// The tokens of a brain: words and single punctuation bytes. Comments and
+/// literals are left out, so a keyword inside one is never mistaken for code.
+fn spans(b: Bytes) -> List[Span] {
+    let n = list.len(b)
+    let mut out: List[Span] = list.new()
+    let mut i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i += 1
+            continue
+        }
+        if c == 47 && i + 1 < n && b[i + 1] == 47 {
+            while i < n && b[i] != 10 { i += 1 }
+            continue
+        }
+        if c == 34 {
+            i += 1
+            while i < n && b[i] != 34 && b[i] != 10 {
+                if b[i] == 92 { i += 1 }
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if c == 39 {
+            // A loop label is a quote and a name with no closing quote.
+            let mut j = i + 1
+            while j < n && word_byte(b[j]) { j += 1 }
+            if j > i + 1 && (j == n || b[j] != 39) {
+                i = j
+                continue
+            }
+            i += 1
+            while i < n && b[i] != 39 && b[i] != 10 {
+                if b[i] == 92 { i += 1 }
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        let lo = i
+        if word_byte(c) {
+            while i < n && word_byte(b[i]) { i += 1 }
+        } else {
+            i += 1
+        }
+        list.push(mut out, Span(lo: lo, hi: i))
+    }
+    out
+}
+
+fn is(b: Bytes, s: Span, word: String) -> bool {
+    let w = string.as_bytes(word)
+    if s.hi - s.lo != list.len(w) { return false }
+    for k in 0 .. list.len(w) { if b[s.lo + k] != w[k] { return false } }
+    true
+}
+
+fn same(b: Bytes, x: Span, y: Span) -> bool {
+    if x.hi - x.lo != y.hi - y.lo { return false }
+    for k in 0 .. x.hi - x.lo { if b[x.lo + k] != b[y.lo + k] { return false } }
+    true
+}
+
+type Decl { name: Span, at: u64, bounded: bool, codec: bool, alias: bool, first: u64, last: u64, reached: bool }
+
+fn declares(b: Bytes, t: List[Span], kind: String, name: String) -> bool {
+    let n = list.len(t)
+    for i in 0 .. n {
+        if i + 2 < n && is(b, t[i], "pub") && is(b, t[i + 1], kind) && is(b, t[i + 2], name) { return true }
+    }
+    false
+}
+
+/// Declares `codec` on a brain's `Memory` and on every type of its own that
+/// Memory holds, so the arena can keep the Memory between ticks as bytes. Each
+/// bound is added on the declaration's own line: the compiler's line numbers
+/// stay the author's. Refuses a brain without the three things the ABI asks.
+pub fn normalize(src: String) -> Result[String, String] {
+    let b = string.as_bytes(src)
+    let t = spans(b)
+    let n = list.len(t)
+    if !declares(b, t, "type", "Memory") { return Error(string.from("the brain must declare `pub type Memory`")) }
+    if !declares(b, t, "fn", "boot") { return Error(string.from("the brain must declare `pub fn boot() -> Memory`")) }
+    if !declares(b, t, "fn", "tick") { return Error(string.from("the brain must declare `pub fn tick(pilot: botapi.abi.Pilot, sense: botapi.abi.Sense, memory: Memory) -> (botapi.abi.Cmd, Memory)`")) }
+    let mut decls: List[Decl] = list.new()
+    let mut i: u64 = 0
+    while i < n {
+        if !is(b, t[i], "type") || i + 2 >= n || (i > 0 && is(b, t[i - 1], ".")) {
+            i += 1
+            continue
+        }
+        let name = t[i + 1]
+        let mut j = i + 2
+        if is(b, t[j], "[") {
+            let mut depth: u64 = 0
+            while j < n {
+                if is(b, t[j], "[") { depth += 1 }
+                if is(b, t[j], "]") { depth -= 1 }
+                j += 1
+                if depth == 0 { break }
+            }
+        }
+        let mut at = t[j - 1].hi
+        let mut bounded = false
+        let mut codec = false
+        if j < n && is(b, t[j], ":") {
+            bounded = true
+            j += 1
+            while j < n {
+                if is(b, t[j], "codec") { codec = true }
+                at = t[j].hi
+                j += 1
+                if j < n && is(b, t[j], "+") { j += 1 } else { break }
+            }
+        }
+        // The linter's rule for telling `type A = B` from a sum of variants.
+        let mut alias = false
+        if j + 2 < n && is(b, t[j], "=") {
+            alias = !(is(b, t[j + 1], "removed") || is(b, t[j + 2], "|") || is(b, t[j + 2], "("))
+        }
+        let mut k = j
+        while k < n && !(is(b, t[k], "type") || is(b, t[k], "fn") || is(b, t[k], "const")) { k += 1 }
+        list.push(mut decls, Decl(name: name, at: at, bounded: bounded, codec: codec, alias: alias, first: j, last: k, reached: false))
+        i = k
+    }
+    let mut todo: List[u64] = list.new()
+    for d in 0 .. list.len(decls) {
+        if is(b, decls[d].name, "Memory") {
+            decls[d].reached = true
+            list.push(mut todo, d)
+        }
+    }
+    while let Some(d) = list.pop(mut todo) {
+        for k in decls[d].first .. decls[d].last {
+            for e in 0 .. list.len(decls) {
+                if !decls[e].reached && same(b, t[k], decls[e].name) {
+                    decls[e].reached = true
+                    list.push(mut todo, e)
+                }
+            }
+        }
+    }
+    let mut out = string.with_capacity(list.len(b) + 16 * list.len(decls))
+    let mut from: u64 = 0
+    for d in 0 .. list.len(decls) {
+        if !decls[d].reached || decls[d].alias || decls[d].codec { continue }
+        string.push(mut out, string.slice(src, from, decls[d].at))
+        string.push(mut out, if decls[d].bounded { " + codec" } else { ": codec" })
+        from = decls[d].at
+    }
+    string.push(mut out, string.slice(src, from, list.len(b)))
+    Ok(take out)
+}
+
+// ---------------------------------------------------------------- the package
+
+fn bot_name(slot: u64) -> String {
+    let mut s = string.from("b")
+    string.push_u64(mut s, slot)
+    s
+}
+
+fn manifest(bots: List[Source]) -> String {
+    let mut s = string.from("[package]\nname = \"pack\"\nmajor = 1\ncharge = \"charge-v1\"\n\n[dependencies]\nstd = { major = 1 }\nbotapi = { major = 1, path = \"botapi\" }\n")
+    for k in 0 .. list.len(bots) {
+        let name = bot_name(bots[k].slot)
+        string.push(mut s, name)
+        string.push(mut s, " = { major = 1, path = \"")
+        string.push(mut s, name)
+        string.push(mut s, "\" }\n")
+    }
+    string.push(mut s, "\n[sources]\n\"main.hirsel\" = \"main\"\n\n[program]\nmodule = \"main\"\nfunction = \"main\"\n\n[workspace]\nmembers = [\"botapi\"")
+    for k in 0 .. list.len(bots) {
+        string.push(mut s, ", \"")
+        string.push(mut s, bot_name(bots[k].slot))
+        string.push(mut s, "\"")
+    }
+    string.push(mut s, "]\n\n[workspace.package]\ncharge = \"charge-v1\"\n")
+    s
+}
+
+fn bot_manifest(slot: u64) -> String {
+    let mut s = string.from("[package]\nname = \"")
+    string.push(mut s, bot_name(slot))
+    string.push(mut s, "\"\nmajor = 1\ncharge = \"charge-v1\"\n\n[dependencies]\nstd = { major = 1 }\nbotapi = { major = 1, path = \"../botapi\" }\n\n[sources]\n\"brain.hirsel\" = \"brain\"\n")
+    s
+}
+
+/// The driver for these bots: the fixed frame loop, a compile-time size check
+/// of each Memory, and the call that picks a bot by its slot.
+fn driver(bots: List[Source]) -> String {
+    let mut s = string.with_capacity(16384)
+    driver_pre(mut s)
+    for k in 0 .. list.len(bots) {
+        string.push(mut s, "const FITS_")
+        string.push_u64(mut s, bots[k].slot)
+        string.push(mut s, ": () = fits(bytes[")
+        string.push(mut s, bot_name(bots[k].slot))
+        string.push(mut s, ".brain.Memory])\n")
+    }
+    driver_mid(mut s)
+    string.push(mut s, "fn dispatch(req: Bytes, j: Job, mut out: Bytes) {\n")
+    for k in 0 .. list.len(bots) {
+        let name = bot_name(bots[k].slot)
+        string.push(mut s, if k == 0 { "    if j.dslot == " } else { "    else if j.dslot == " })
+        string.push_u64(mut s, bots[k].slot)
+        string.push(mut s, " { drive((std.codec.of() : std.codec.Codec[")
+        string.push(mut s, name)
+        string.push(mut s, ".brain.Memory]), ")
+        string.push(mut s, name)
+        string.push(mut s, ".brain.boot, ")
+        string.push(mut s, name)
+        string.push(mut s, ".brain.tick, req, j, mut out) }\n")
+    }
+    string.push(mut s, if list.len(bots) == 0 { "    refuse(mut out, j, 7, 0)\n}\n" } else { "    else { refuse(mut out, j, 7, 0) }\n}\n" })
+    driver_post(mut s)
+    s
+}
+
+fn under(dir: String, name: String) -> String {
+    let mut s = string.from(dir)
+    string.push(mut s, "/")
+    string.push(mut s, name)
+    s
+}
+
+fn put_file(work: Dir, dir: String, name: String, text: String) -> Result[(), String] waits {
+    match std.file.write(work, under(dir, name), string.as_bytes(text)) {
+        Ok(()) => Ok(()),
+        Error(_) => {
+            let mut e = string.from("cannot write ")
+            string.push(mut e, under(dir, name))
+            Error(take e)
+        }
+    }
+}
+
+fn make_dir(work: Dir, dir: String) -> Result[(), String] waits {
+    match host.mkdir(work, dir) {
+        Ok(()) => Ok(()),
+        Error(_) => {
+            let mut e = string.from("cannot create ")
+            string.push(mut e, dir)
+            Error(take e)
+        }
+    }
+}
+
+/// Writes the pack package for `bots` at `dir` under the work directory,
+/// replacing whatever was there. The bot ABI is copied from the arena's own.
+pub fn write(work: Dir, root: Dir, dir: String, bots: List[Source]) -> Result[(), String] waits {
+    let abi = match std.file.read_string(root, "botapi/abi.hirsel") {
+        Ok(take s) => take s,
+        Error(_) => return Error(string.from("cannot read botapi/abi.hirsel")),
+    }
+    let _ = host.remove_tree(work, dir)
+    make_dir(work, dir)?
+    let api = under(dir, "botapi")
+    make_dir(work, api)?
+    put_file(work, api, "hirsel.toml", "[package]\nname = \"botapi\"\nmajor = 1\ncharge = \"charge-v1\"\n\n[sources]\n\"abi.hirsel\" = \"abi\"\n")?
+    put_file(work, api, "abi.hirsel", abi)?
+    for k in 0 .. list.len(bots) {
+        let at = under(dir, bot_name(bots[k].slot))
+        make_dir(work, at)?
+        put_file(work, at, "hirsel.toml", bot_manifest(bots[k].slot))?
+        put_file(work, at, "brain.hirsel", bots[k].brain)?
+    }
+    put_file(work, dir, "hirsel.toml", manifest(bots))?
+    put_file(work, dir, "main.hirsel", driver(bots))
+}
+
+// ---------------------------------------------------------------- frames
+
+fn put_f64(mut b: Bytes, x: f64) { list.put_word_le(mut b, float.to_bits64(x)) }
+
+fn f64_at(b: Bytes, at: u64) -> f64 {
+    let bits: u64 = list.word_le(b, at)
+    float.from_bits64(bits)
+}
+
+fn low32(x: u64) -> u32 { if x > 4294967295 { 4294967295 } else { int.truncate(x) } }
+
+/// The shard a design's brain lives in, and its slot there. `base` is the
+/// first custom design id of the arena.
+pub fn pack_of(design: u64, base: u64) -> u64 { (design - base) / PACK_BOTS }
+pub fn slot_of(design: u64, base: u64) -> u64 { (design - base) % PACK_BOTS }
+
+/// The tick frame for pack `p`: every call the arena raised this tick for a
+/// bot whose design lives there, with the bot's Memory. None when there is
+/// nothing to ask.
+pub fn request(w: arena.World, base: u64, p: u64) -> Option[Bytes] {
+    let mut b: Bytes = list.with_capacity(2048)
+    list.put_word_le(mut b, 0u32)
+    list.push(mut b, 1u8)
+    list.push(mut b, 0u8)
+    let mut n: u8 = 0
+    for k in 0 .. list.len(w.asks) {
+        let a = view w.asks[k]
+        let design: u64 = int.widen(a.design)
+        if design < base || pack_of(design, base) != p || n == 255 { continue }
+        let slot: u64 = int.widen(a.slot)
+        let dslot: u8 = int.truncate(slot_of(design, base))
+        let bot: u8 = int.truncate(slot)
+        list.push(mut b, bot)
+        list.put_word_le(mut b, a.serial)
+        list.push(mut b, dslot)
+        list.put_word_le(mut b, low32(a.steps))
+        list.put_word_le(mut b, low32(a.cap))
+        let mut pf: u8 = 0
+        if a.pilot.linked { pf = pf | 1 }
+        if a.pilot.a { pf = pf | 2 }
+        if a.pilot.b { pf = pf | 4 }
+        list.push(mut b, pf)
+        put_f64(mut b, a.pilot.throttle)
+        put_f64(mut b, a.pilot.steer)
+        list.put_word_le(mut b, a.sense.tick)
+        let mut sf: u8 = 0
+        if a.sense.upside_down { sf = sf | 1 }
+        if a.sense.airborne { sf = sf | 2 }
+        if a.sense.on_pad { sf = sf | 4 }
+        if a.sense.browned { sf = sf | 8 }
+        list.push(mut b, sf)
+        put_f64(mut b, a.sense.speed)
+        put_f64(mut b, a.sense.yaw_rate)
+        put_f64(mut b, a.sense.tilt)
+        put_f64(mut b, a.sense.rim_bearing)
+        put_f64(mut b, a.sense.rim_range)
+        put_f64(mut b, a.sense.pad_bearing)
+        put_f64(mut b, a.sense.pad_range)
+        for i in 0u64 .. 24 { put_f64(mut b, a.sense.parts[i]) }
+        for i in 0u64 .. 8 { put_f64(mut b, a.sense.ready[i]) }
+        let seen: u8 = if a.sense.radar_n > 8 { 8 } else { int.truncate(a.sense.radar_n) }
+        list.push(mut b, seen)
+        for i in 0u64 .. 8 {
+            put_f64(mut b, a.sense.radar[i].bearing)
+            put_f64(mut b, a.sense.radar[i].range)
+            put_f64(mut b, a.sense.radar[i].closing)
+            put_f64(mut b, a.sense.radar[i].mass)
+        }
+        let mem = view w.cmem[slot]
+        let size: u16 = int.truncate(list.len(mem))
+        list.put_word_le(mut b, size)
+        for i in 0 .. list.len(mem) { list.push(mut b, mem[i]) }
+        n += 1
+    }
+    if n == 0 { return None }
+    b[5] = n
+    let total = low32(list.len(b) - 4)
+    list.set_word_le(mut b, 0, total)
+    Some(take b)
+}
+
+/// Gives the arena a pack's answers. False when the frame is not a whole
+/// answer frame; the answers before the damage have been applied.
+pub fn apply(mut w: arena.World, reply: Bytes) -> bool {
+    let size = list.len(reply)
+    if size < 2 || reply[0] != 1 { return false }
+    let n: u64 = int.widen(reply[1])
+    let mut at: u64 = 2
+    for k in 0 .. n {
+        if at + ANSWER > size { return false }
+        let slot: u64 = int.widen(reply[at])
+        let serial: u32 = list.word_le(reply, at + 1)
+        let fault = reply[at + 5]
+        let site: u64 = list.word_le(reply, at + 6)
+        let mut cmd = botapi.abi.idle()
+        cmd.left = f64_at(reply, at + 14)
+        cmd.right = f64_at(reply, at + 22)
+        let fire = reply[at + 30]
+        for i in 0u8 .. 8 {
+            let k8: u64 = int.widen(i)
+            cmd.fire[k8] = fire & (1u8 << i) != 0
+            cmd.spin[k8] = f64_at(reply, at + 31 + 8 * k8)
+        }
+        let len16: u16 = list.word_le(reply, at + 95)
+        let len: u64 = int.widen(len16)
+        at += ANSWER
+        if at + len > size { return false }
+        arena.answer(mut w, slot, serial, cmd, fault, site, list.slice(reply, at, at + len))
+        at += len
+    }
+    true
+}
+
+// ---------------------------------------------------------------- the process
+
+/// A running pack process and the bytes read from it past the last frame.
+pub type Child { proc: Proc, w: WriteHalf, r: ReadHalf, buf: Bytes }
+
+fn words(items: List[String]) -> List[Bytes] {
+    let mut out: List[Bytes] = list.new()
+    for k in 0 .. list.len(items) { list.push(mut out, string.into_bytes(string.from(items[k]))) }
+    out
+}
+
+/// Starts `hirsel run` on the package at `dir` under the work directory. The
+/// child is granted its two pipes and nothing else. Dropping the Child ends it.
+pub fn launch(e: Exec, dir: String) -> Result[Child, String] waits {
+    let mut items: List[String] = list.new()
+    for a in ["run", ".", "--backend", "cranelift", "--limit", "134217728", "--grant", "Stdin", "--grant", "Stdout"] { list.push(mut items, string.from(a)) }
+    let l = Launch(program: "hirsel", args: words(items), env: list.new(), dir: "work", path: string.from(dir), stdin: Piped, stdout: Piped, stderr: Discard)
+    let spawned = match exec.spawn(e, l) {
+        Ok(take s) => take s,
+        Error(Denied) => return Error(string.from("the Exec profile refused to start the pack")),
+        Error(_) => return Error(string.from("the pack process did not start")),
+    }
+    let Spawned(take proc, take stdin, take stdout, _) = take spawned
+    let Some(take w) = take stdin else { return Error(string.from("the pack process has no stdin")) }
+    let Some(take r) = take stdout else { return Error(string.from("the pack process has no stdout")) }
+    Ok(Child(proc: take proc, w: take w, r: take r, buf: list.with_capacity(65536)))
+}
+
+/// Sends one frame and waits for the frame that answers it, returned without
+/// its length. An error means the process is gone or hung and must be dropped.
+pub fn exchange(mut c: Child, frame: Bytes, until: Until) -> Result[Bytes, String] waits {
+    let none: Bytes = list.new()
+    let mut sent: u64 = 0
+    while sent < list.len(frame) {
+        match host.send_pair(mut c.w, list.slice(frame, sent, list.len(frame)), none, until) {
+            Ok(n) => { sent += n },
+            Error(_) => return Error(string.from("the pack stopped reading")),
+        }
+    }
+    let mut need: u64 = 4
+    let mut sized = false
+    loop {
+        if !sized && list.len(c.buf) >= 4 {
+            let n: u32 = list.word_le(c.buf, 0)
+            let wide: u64 = int.widen(n)
+            if wide > FRAME_MAX { return Error(string.from("the pack sent an oversized frame")) }
+            need = 4 + wide
+            sized = true
+        }
+        if sized && list.len(c.buf) >= need { break }
+        match host.recv_bounded(mut c.r, mut c.buf, 65536, until) {
+            Ok(0) => return Error(string.from("the pack process ended")),
+            Ok(_) => {},
+            Error(_) => return Error(string.from("the pack did not answer in time")),
+        }
+    }
+    let mut out: Bytes = list.with_capacity(need - 4)
+    for k in 4 .. need { list.push(mut out, c.buf[k]) }
+    let rest = list.len(c.buf) - need
+    list.copy_within(mut c.buf, need, 0, rest)
+    list.truncate(mut c.buf, rest)
+    Ok(take out)
+}
+
+/// The readiness ping: the pack has compiled and its frame loop is answering.
+pub fn ping(mut c: Child, until: Until) -> Result[(), String] waits {
+    let mut frame: Bytes = list.new()
+    list.put_word_le(mut frame, 2u32)
+    list.push(mut frame, 0u8)
+    list.push(mut frame, 42u8)
+    let pong = exchange(mut c, frame, until)?
+    if list.len(pong) == 2 && pong[0] == 0 && pong[1] == 42 { Ok(()) } else { Error(string.from("the pack answered its ping wrongly")) }
+}
+
+/// Runs `hirsel check . --json` on the package at `dir` and returns what it
+/// printed: the compiler's own verdict on a brain.
+pub fn compile_check(e: Exec, clock: Clock, dir: String) -> Result[String, String] waits {
+    let mut items: List[String] = list.new()
+    for a in ["check", ".", "--json"] { list.push(mut items, string.from(a)) }
+    let l = Launch(program: "hirsel", args: words(items), env: list.new(), dir: "work", path: string.from(dir), stdin: Discard, stdout: Piped, stderr: Discard)
+    let spawned = match exec.spawn(e, l) {
+        Ok(take s) => take s,
+        Error(Denied) => return Error(string.from("the Exec profile refused to start the compiler")),
+        Error(_) => return Error(string.from("the compiler did not start")),
+    }
+    let Spawned(take p, _, take stdout, _) = take spawned
+    let mut proc = take p
+    let Some(take r0) = take stdout else { return Error(string.from("the compiler has no stdout")) }
+    let mut r = take r0
+    let until = At(clock, host.mono_ns(clock) + 30000000000)
+    let mut text: Bytes = list.with_capacity(8192)
+    loop {
+        if list.len(text) > FRAME_MAX { return Error(string.from("the compiler printed too much")) }
+        match host.recv_bounded(mut r, mut text, 65536, until) {
+            Ok(0) => break,
+            Ok(_) => {},
+            Error(_) => return Error(string.from("the compiler did not finish in time")),
+        }
+    }
+    let _ = exec.wait(mut proc, until)
+    match string.from_utf8(take text) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error(string.from("the compiler printed bytes that are not text")),
+    }
+}
+
+// ---------------------------------------------------------------- the worker
+
+/// The arena's end of a pack worker. `tx` holds one frame: a tick offered
+/// while the worker is busy with the last is dropped, never waited for.
+pub type Link: send { tx: Sender[Bytes], rx: Receiver[Bytes] }
+
+/// A started pack: its link, the task that owns its process, and how long the
+/// process took from spawn to pong.
+pub type Running { link: Link, task: Task[()], ms: u64 }
+
+type Work: send { e: Exec, clock: Clock, dir: String, rx: Receiver[Bytes], tx: Sender[Bytes], ready: Sender[Result[u64, String]] }
+
+/// Owns one pack process. The process is spawned here because a `Proc` cannot
+/// leave the task that made it. A process that dies or hangs is replaced from
+/// the same package; the task ends when the arena drops its Link.
+fn worker(take a: Work) waits {
+    let Work(e, clock, dir: take dir, rx: take rx, tx: take tx, ready: take ready) = take a
+    let mut told = false
+    loop {
+        let t0 = host.mono_ns(clock)
+        let made: Result[Child, String] = match launch(e, dir) {
+            Ok(take c) => {
+                let mut fresh = take c
+                match ping(mut fresh, At(clock, t0 + 20000000000)) {
+                    Ok(()) => Ok(take fresh),
+                    Error(take why) => Error(take why),
+                }
+            },
+            Error(take why) => Error(take why),
+        }
+        let mut child = match take made {
+            Ok(take c) => take c,
+            Error(take why) => {
+                if !told {
+                    let _ = channel.try_send(ready, Error(take why))
+                    return
+                }
+                host.sleep_until(clock, host.mono_ns(clock) + 2000000000)
+                continue
+            },
+        }
+        if !told {
+            told = true
+            let _ = channel.try_send(ready, Ok((host.mono_ns(clock) - t0) / 1000000))
+        }
+        loop {
+            let Ok(take frame) = channel.receive(rx) else { return }
+            match exchange(mut child, frame, At(clock, host.mono_ns(clock) + 1000000000)) {
+                Ok(take reply) => {
+                    if let Error(Closed(_)) = channel.try_send(tx, take reply) { return }
+                },
+                Error(_) => break,
+            }
+        }
+    }
+}
+
+/// Starts a worker on the package at `dir` and waits until its process has
+/// answered the readiness ping.
+pub fn start(tasks: Tasks, e: Exec, clock: Clock, dir: String) -> Result[Running, String] waits {
+    let (qtx, qrx): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let (atx, arx): (Sender[Bytes], Receiver[Bytes]) = channel.new(2)
+    let (rtx, rrx): (Sender[Result[u64, String]], Receiver[Result[u64, String]]) = channel.new(1)
+    let mut handle = task.spawn(tasks, bytes 4194304, Work(e, clock, dir: string.from(dir), rx: take qrx, tx: take atx, ready: take rtx), worker)
+    let outcome = match channel.receive_until(rrx, At(clock, host.mono_ns(clock) + 25000000000)) {
+        Ok(take r) => take r,
+        Error(_) => Error(string.from("the pack did not become ready in time")),
+    }
+    match take outcome {
+        Ok(ms) => Ok(Running(link: Link(tx: take qtx, rx: take arx), task: take handle, ms: ms)),
+        Error(take why) => {
+            task.cancel(mut handle)
+            let _ = task.join(take handle)
+            Error(take why)
+        },
+    }
+}
+
+/// Ends a worker whose Link the arena has dropped, and with it the process.
+pub fn stop(take t: Task[()]) waits {
+    let mut handle = take t
+    task.cancel(mut handle)
+    let _ = task.join(take handle)
+}
+
+// ---------------------------------------------------------------- the driver's text
+
+fn driver_pre(mut s: String) {
+    string.push(mut s, "// Generated by brownout: a Brain-Pack driver. One process runs every custom\n")
+    string.push(mut s, "// ECU in this pack, each behind its own byte and step bounds, with no\n")
+    string.push(mut s, "// capability past the two pipes the arena drives it through.\n")
+    string.push(mut s, "\n")
+    string.push(mut s, "fn fits(size: u64) {\n")
+    string.push(mut s, "    if size > 1024 { core.fail(\"a bot's Memory is larger than 1024 bytes\") }\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "\n")
+}
+
+fn driver_mid(mut s: String) {
+    string.push(mut s, "\n")
+    string.push(mut s, "type Ran[M] = Result[Result[Result[Result[(botapi.abi.Cmd, M), Causes], Capacity], OutOfTime], Capacity]\n")
+    string.push(mut s, "\n")
+    string.push(mut s, "fn first(causes: Causes) -> (u8, u64) {\n")
+    string.push(mut s, "    for c in causes {\n")
+    string.push(mut s, "        let code: u8 = match c.kind {\n")
+    string.push(mut s, "            Overflow => 4,\n")
+    string.push(mut s, "            Bounds => 5,\n")
+    string.push(mut s, "            Division => 3,\n")
+    string.push(mut s, "            Unwrap => 6,\n")
+    string.push(mut s, "            Fail(_) => 7,\n")
+    string.push(mut s, "            Cancelled => 8,\n")
+    string.push(mut s, "            Capacity(_) => 2,\n")
+    string.push(mut s, "            OutOfTime => 1,\n")
+    string.push(mut s, "        }\n")
+    string.push(mut s, "        return (code, site_word(c.site))\n")
+    string.push(mut s, "    }\n")
+    string.push(mut s, "    (7, 0)\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "\n")
+    string.push(mut s, "fn settle[M: plain](take r: Ran[M]) -> Result[(botapi.abi.Cmd, M), (u8, u64)] {\n")
+    string.push(mut s, "    match take r {\n")
+    string.push(mut s, "        Ok(Ok(Ok(Ok(take v)))) => Ok(take v),\n")
+    string.push(mut s, "        Ok(Ok(Ok(Error(causes)))) => Error(first(causes)),\n")
+    string.push(mut s, "        Ok(Ok(Error(_))) => Error((2, 0)),\n")
+    string.push(mut s, "        Ok(Error(_)) => Error((1, 0)),\n")
+    string.push(mut s, "        Error(_) => Error((2, 0)),\n")
+    string.push(mut s, "    }\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "\n")
+    string.push(mut s, "fn f64_at(b: Bytes, mut at: u64) -> f64 {\n")
+    string.push(mut s, "    let bits: u64 = list.word_le(b, at)\n")
+    string.push(mut s, "    at += 8\n")
+    string.push(mut s, "    float.from_bits64(bits)\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "\n")
+    string.push(mut s, "fn put_f64(mut b: Bytes, x: f64) { list.put_word_le(mut b, float.to_bits64(x)) }\n")
+    string.push(mut s, "\n")
+    string.push(mut s, "type Job { slot: u8, serial: u32, dslot: u8, steps: u64, cap: u64, pilot: botapi.abi.Pilot, sense: botapi.abi.Sense, mem_at: u64, mem_len: u64 }\n")
+    string.push(mut s, "\n")
+    string.push(mut s, "fn job_at(b: Bytes, mut at: u64) -> Job {\n")
+    string.push(mut s, "    let slot = b[at]\n")
+    string.push(mut s, "    let serial: u32 = list.word_le(b, at + 1)\n")
+    string.push(mut s, "    let dslot = b[at + 5]\n")
+    string.push(mut s, "    let steps32: u32 = list.word_le(b, at + 6)\n")
+    string.push(mut s, "    let cap32: u32 = list.word_le(b, at + 10)\n")
+    string.push(mut s, "    let pf = b[at + 14]\n")
+    string.push(mut s, "    at += 15\n")
+    string.push(mut s, "    let throttle = f64_at(b, mut at)\n")
+    string.push(mut s, "    let steer = f64_at(b, mut at)\n")
+    string.push(mut s, "    let pilot = botapi.abi.Pilot(linked: pf & 1 != 0, throttle, steer, a: pf & 2 != 0, b: pf & 4 != 0)\n")
+    string.push(mut s, "    let tick: u64 = list.word_le(b, at)\n")
+    string.push(mut s, "    let sf = b[at + 8]\n")
+    string.push(mut s, "    at += 9\n")
+    string.push(mut s, "    let speed = f64_at(b, mut at)\n")
+    string.push(mut s, "    let yaw_rate = f64_at(b, mut at)\n")
+    string.push(mut s, "    let tilt = f64_at(b, mut at)\n")
+    string.push(mut s, "    let rim_bearing = f64_at(b, mut at)\n")
+    string.push(mut s, "    let rim_range = f64_at(b, mut at)\n")
+    string.push(mut s, "    let pad_bearing = f64_at(b, mut at)\n")
+    string.push(mut s, "    let pad_range = f64_at(b, mut at)\n")
+    string.push(mut s, "    let mut parts: Inline[f64, 24] = [0.0; 24]\n")
+    string.push(mut s, "    for k in 0u64 .. 24 { parts[k] = f64_at(b, mut at) }\n")
+    string.push(mut s, "    let mut ready: Inline[f64, 8] = [0.0; 8]\n")
+    string.push(mut s, "    for k in 0u64 .. 8 { ready[k] = f64_at(b, mut at) }\n")
+    string.push(mut s, "    let radar_n: u64 = int.widen(b[at])\n")
+    string.push(mut s, "    at += 1\n")
+    string.push(mut s, "    let mut radar: Inline[botapi.abi.Contact, 8] = [botapi.abi.Contact(bearing: 0.0, range: 0.0, closing: 0.0, mass: 0.0); 8]\n")
+    string.push(mut s, "    for k in 0u64 .. 8 {\n")
+    string.push(mut s, "        let bearing = f64_at(b, mut at)\n")
+    string.push(mut s, "        let range = f64_at(b, mut at)\n")
+    string.push(mut s, "        let closing = f64_at(b, mut at)\n")
+    string.push(mut s, "        let mass = f64_at(b, mut at)\n")
+    string.push(mut s, "        radar[k] = botapi.abi.Contact(bearing, range, closing, mass)\n")
+    string.push(mut s, "    }\n")
+    string.push(mut s, "    let mem16: u16 = list.word_le(b, at)\n")
+    string.push(mut s, "    at += 2\n")
+    string.push(mut s, "    let mem_len: u64 = int.widen(mem16)\n")
+    string.push(mut s, "    let mem_at = at\n")
+    string.push(mut s, "    at += mem_len\n")
+    string.push(mut s, "    let steps: u64 = int.widen(steps32)\n")
+    string.push(mut s, "    let sense = botapi.abi.Sense(tick, steps, upside_down: sf & 1 != 0, airborne: sf & 2 != 0, on_pad: sf & 4 != 0, browned: sf & 8 != 0, speed, yaw_rate, tilt, rim_bearing, rim_range, pad_bearing, pad_range, parts, ready, radar, radar_n)\n")
+    string.push(mut s, "    Job(slot, serial, dslot, steps, cap: int.widen(cap32), pilot, sense, mem_at, mem_len)\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "\n")
+    string.push(mut s, "fn head(mut out: Bytes, j: Job, fault: u8, site: u64, cmd: botapi.abi.Cmd) {\n")
+    string.push(mut s, "    list.push(mut out, j.slot)\n")
+    string.push(mut s, "    list.put_word_le(mut out, j.serial)\n")
+    string.push(mut s, "    list.push(mut out, fault)\n")
+    string.push(mut s, "    list.put_word_le(mut out, site)\n")
+    string.push(mut s, "    put_f64(mut out, cmd.left)\n")
+    string.push(mut s, "    put_f64(mut out, cmd.right)\n")
+    string.push(mut s, "    let mut fire: u8 = 0\n")
+    string.push(mut s, "    for k in 0u8 .. 8 { if cmd.fire[int.widen(k)] { fire = fire | (1u8 << k) } }\n")
+    string.push(mut s, "    list.push(mut out, fire)\n")
+    string.push(mut s, "    for k in 0u64 .. 8 { put_f64(mut out, cmd.spin[k]) }\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "\n")
+    string.push(mut s, "/// A bot the tick could not run: it faults and keeps the Memory it had.\n")
+    string.push(mut s, "fn refuse(mut out: Bytes, j: Job, fault: u8, site: u64) {\n")
+    string.push(mut s, "    head(mut out, j, fault, site, botapi.abi.idle())\n")
+    string.push(mut s, "    list.put_word_le(mut out, 0u16)\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "\n")
+    string.push(mut s, "/// One bot's tick behind its ECU fences. Its Memory crosses as bytes; bytes\n")
+    string.push(mut s, "/// that do not decode (a first tick, a redeployed layout) boot it afresh.\n")
+    string.push(mut s, "fn drive[M: plain + codec](c: std.codec.Codec[M], boot: fn() -> M, tick: fn(botapi.abi.Pilot, botapi.abi.Sense, M) -> (botapi.abi.Cmd, M), req: Bytes, j: Job, mut out: Bytes) {\n")
+    string.push(mut s, "    let m: M = if j.mem_len == 0 { boot() } else {\n")
+    string.push(mut s, "        match std.codec.decode(c, list.slice(req, j.mem_at, j.mem_at + j.mem_len)) { Ok(x) => x, Error(_) => boot() }\n")
+    string.push(mut s, "    }\n")
+    string.push(mut s, "    let p = j.pilot\n")
+    string.push(mut s, "    let s = j.sense\n")
+    string.push(mut s, "    let r = bound bytes j.cap { bound steps j.steps { isolate(fn() -> (botapi.abi.Cmd, M) { tick(p, s, m) }) } }\n")
+    string.push(mut s, "    match settle(take r) {\n")
+    string.push(mut s, "        Ok((cmd, next)) => {\n")
+    string.push(mut s, "            let start = list.len(out)\n")
+    string.push(mut s, "            head(mut out, j, 0, 0, cmd)\n")
+    string.push(mut s, "            let at = list.len(out)\n")
+    string.push(mut s, "            list.put_word_le(mut out, 0u16)\n")
+    string.push(mut s, "            let _ = std.codec.encode(c, next, mut out)\n")
+    string.push(mut s, "            let size = list.len(out) - at - 2\n")
+    string.push(mut s, "            if size > 4096 {\n")
+    string.push(mut s, "                list.truncate(mut out, start)\n")
+    string.push(mut s, "                refuse(mut out, j, 2, 0)\n")
+    string.push(mut s, "            } else {\n")
+    string.push(mut s, "                let n: u16 = int.truncate(size)\n")
+    string.push(mut s, "                list.set_word_le(mut out, at, n)\n")
+    string.push(mut s, "            }\n")
+    string.push(mut s, "        },\n")
+    string.push(mut s, "        Error((code, site)) => refuse(mut out, j, code, site),\n")
+    string.push(mut s, "    }\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "\n")
+}
+
+fn driver_post(mut s: String) {
+    string.push(mut s, "\n")
+    string.push(mut s, "pub fn main(input: Stdin, output: Stdout) -> Result[(), ()] waits {\n")
+    string.push(mut s, "    let mut buf: Bytes = list.with_capacity(65536)\n")
+    string.push(mut s, "    let mut out: Bytes = list.with_capacity(65536)\n")
+    string.push(mut s, "    loop {\n")
+    string.push(mut s, "        // One frame: a u32 length, then that many bytes.\n")
+    string.push(mut s, "        let mut need: u64 = 4\n")
+    string.push(mut s, "        let mut sized = false\n")
+    string.push(mut s, "        loop {\n")
+    string.push(mut s, "            if !sized && list.len(buf) >= 4 {\n")
+    string.push(mut s, "                let n: u32 = list.word_le(buf, 0)\n")
+    string.push(mut s, "                let wide: u64 = int.widen(n)\n")
+    string.push(mut s, "                if wide == 0 || wide > 1048576 { return Error(()) }\n")
+    string.push(mut s, "                need = 4 + wide\n")
+    string.push(mut s, "                sized = true\n")
+    string.push(mut s, "            }\n")
+    string.push(mut s, "            if sized && list.len(buf) >= need { break }\n")
+    string.push(mut s, "            list.reserve(mut buf, 65536)\n")
+    string.push(mut s, "            match stdin.read(input, mut buf, Never) {\n")
+    string.push(mut s, "                Ok(0) => return Ok(()),\n")
+    string.push(mut s, "                Ok(_) => {},\n")
+    string.push(mut s, "                Error(_) => return Error(()),\n")
+    string.push(mut s, "            }\n")
+    string.push(mut s, "        }\n")
+    string.push(mut s, "        list.clear(mut out)\n")
+    string.push(mut s, "        list.put_word_le(mut out, 0u32)\n")
+    string.push(mut s, "        let kind = buf[4]\n")
+    string.push(mut s, "        list.push(mut out, kind)\n")
+    string.push(mut s, "        if kind == 1 && need >= 6 {\n")
+    string.push(mut s, "            let n: u64 = int.widen(buf[5])\n")
+    string.push(mut s, "            list.push(mut out, buf[5])\n")
+    string.push(mut s, "            let mut at: u64 = 6\n")
+    string.push(mut s, "            for _ in 0 .. n {\n")
+    string.push(mut s, "                let j = job_at(buf, mut at)\n")
+    string.push(mut s, "                dispatch(buf, j, mut out)\n")
+    string.push(mut s, "            }\n")
+    string.push(mut s, "        } else {\n")
+    string.push(mut s, "            for k in 5 .. need { list.push(mut out, buf[k]) }\n")
+    string.push(mut s, "        }\n")
+    string.push(mut s, "        let total: u32 = int.truncate(list.len(out) - 4)\n")
+    string.push(mut s, "        list.set_word_le(mut out, 0, total)\n")
+    string.push(mut s, "        if let Error(_) = stdout.write_bytes(output, out) { return Error(()) }\n")
+    string.push(mut s, "        // Keep whatever followed this frame.\n")
+    string.push(mut s, "        let rest = list.len(buf) - need\n")
+    string.push(mut s, "        list.copy_within(mut buf, need, 0, rest)\n")
+    string.push(mut s, "        list.truncate(mut buf, rest)\n")
+    string.push(mut s, "    }\n")
+    string.push(mut s, "}\n")
+}

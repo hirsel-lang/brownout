@@ -6,6 +6,7 @@ charge = "charge-v1"
 [dependencies]
 std = { major = 1 }
 botapi = { major = 1, path = "botapi" }
+mcp = { major = 1, path = "vendor/mcp" }
 wedge = { major = 1, path = "bots/wedge" }
 flipper = { major = 1, path = "bots/flipper" }
 drum = { major = 1, path = "bots/drum" }
@@ -24,6 +25,8 @@ gremlin_oom = { major = 1, path = "bots/gremlin_oom" }
 "src/drill.hirsel" = "drill"
 "src/wire.hirsel" = "wire"
 "src/lint.hirsel" = "lint"
+"src/pack.hirsel" = "pack"
+"src/mcp_api.hirsel" = "mcp_api"
 "src/main.hirsel" = "main"
 
 [program]
@@ -39,7 +42,7 @@ dirs = ["."]
 "src/tests.hirsel" = "tests"
 
 [workspace]
-members = ["botapi", "bots/wedge", "bots/flipper", "bots/drum", "bots/bar", "bots/plow", "bots/gremlin_loop", "bots/gremlin_div", "bots/gremlin_oom"]
+members = ["botapi", "vendor/mcp", "bots/wedge", "bots/flipper", "bots/drum", "bots/bar", "bots/plow", "bots/gremlin_loop", "bots/gremlin_div", "bots/gremlin_oom"]
 
 [workspace.package]
 charge = "charge-v1"
