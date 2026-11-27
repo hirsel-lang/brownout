@@ -98,6 +98,29 @@ button:disabled { opacity: 0.4; cursor: default; }
 .stat.wide i { text-transform: none; }
 .stat.wide b { min-width: 17ch; }
 .stat.hot { border-left-color: var(--ecu); }
+.floor-ctrl { gap: 2px; border-left-color: rgba(245, 158, 11, 0.45); }
+.floor-row { display: inline-flex; align-items: center; gap: 3px; }
+#proof .floor-row button {
+  padding: 2px 6px;
+  min-width: 20px;
+  height: 20px;
+  font: 700 12px/1 var(--mono);
+  letter-spacing: 0;
+}
+#sel-floor {
+  height: 20px;
+  padding: 0 4px;
+  font: 700 12px/1 var(--mono);
+  color: #fff;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+#sel-floor:hover { background: rgba(255, 255, 255, 0.13); border-color: rgba(255, 255, 255, 0.25); }
+#sel-floor:focus-visible { outline: 2px solid var(--molten-hi); outline-offset: 1px; }
+#sel-floor option { background: var(--panel-solid); color: var(--text); }
 .stat.hot b { color: var(--ecu); text-shadow: 0 0 9px rgba(150, 200, 255, 0.7); }
 .claim {
   font: 600 11px/1 var(--mono);

@@ -1,14 +1,14 @@
 // The client half of the Brownout binary protocol (see src/wire.hirsel).
 // No DOM: the browser client and tools/verify.mjs both import this file.
 
-export const HELLO = 1, INPUT = 2, SPAWN = 3, AUTO = 4, SELECT = 5, PING = 6, DESPAWN = 7, TOKEN = 8;
-export const WELCOME = 0x10, SNAPSHOT = 0x11, OWN = 0x12, DESIGN = 0x13, READY = 0x14;
+export const HELLO = 1, INPUT = 2, SPAWN = 3, AUTO = 4, SELECT = 5, PING = 6, DESPAWN = 7, TOKEN = 8, FLOOR = 9;
+export const WELCOME = 0x10, SNAPSHOT = 0x11, OWN = 0x12, DESIGN = 0x13, READY = 0x14, ARENA_FLOOR = 0x15;
 export const NOBODY = 0xffff;
 export const SUBPROTOCOL = 'hirsel.4';
 
 export const EV = { HIT: 1, SHEAR: 2, FAULT: 3, KILL: 4, FIRE: 5, EMP: 6, HAZARD: 7, SPAWN: 8, PICKUP: 9, UNTANGLE: 10 };
 export const WHY = ['destroyed', 'ring-out', 'turtled', 'glitch', 'withdrawn'];
-export const FAULTS = ['ok', 'OutOfTime', 'Capacity', 'Division', 'Overflow', 'Bounds', 'Unwrap', 'Fail', 'Cancelled'];
+export const FAULTS = ['ok', 'OutOfTime', 'Capacity', 'Division', 'Overflow', 'Bounds', 'Unwrap', 'Fail', 'Cancelled', 'Stack'];
 export const KIND = { CORE: 0, LIGHT: 1, WEDGE: 2, HEAVY: 3, WHEEL: 4, RAM: 5, FLIPPER: 6, EMP: 7, DRUM: 8, BAR: 9, RADAR: 10, AXE: 11, SCRAP: 255 };
 export const KIND_NAMES = ['Core', 'LightFrame', 'Wedge', 'HeavySteel', 'GripWheel', 'Ram', 'Flipper', 'EmpPulse', 'VerticalDrum', 'HorizontalBar', 'Radar', 'Axe'];
 export const FLAG = { HUMAN: 1, AUTO: 2, STALLED: 4, BROWNED: 8, ON_PAD: 16, EMP: 32, ZAP: 64, TURTLE: 128 };
@@ -21,6 +21,7 @@ export const auto = (on) => new Uint8Array([AUTO, on ? 1 : 0]);
 export const select = (slot) => new Uint8Array([SELECT, slot & 0xff, (slot >> 8) & 0xff]);
 export const ping = () => new Uint8Array([PING]);
 export const despawn = () => new Uint8Array([DESPAWN]);
+export const floor = (count) => new Uint8Array([FLOOR, Math.max(0, Math.min(255, Math.round(Number(count) || 0)))]);
 
 // A player token is 8..64 ASCII letters, digits, dashes and underscores. Any
 // other character is dropped and the rest cut to 64; null if under 8 remain.
@@ -94,6 +95,15 @@ export function ready(buf) {
   r.u8();
   const o = { id: r.u8(), name: r.text() };
   if (!r.done) throw new Error('ready: trailing bytes');
+  return o;
+}
+
+// The arena's current AI bot target and cap.
+export function arenaFloor(buf) {
+  const r = new Reader(buf);
+  r.u8();
+  const o = { floor: r.u8(), max: r.u8() };
+  if (!r.done) throw new Error('floor: trailing bytes');
   return o;
 }
 

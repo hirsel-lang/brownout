@@ -651,6 +651,7 @@ fn driver_mid(mut s: String) {
     string.push(mut s, "            Cancelled => 8,\n")
     string.push(mut s, "            Capacity(_) => 2,\n")
     string.push(mut s, "            OutOfTime => 1,\n")
+    string.push(mut s, "            Stack => 9,\n")
     string.push(mut s, "        }\n")
     string.push(mut s, "        return (code, site_word(c.site))\n")
     string.push(mut s, "    }\n")

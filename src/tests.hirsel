@@ -347,3 +347,18 @@ fn ecu_runtime_names_and_module_function_values() -> Result[(), ()] {
     accepts("fn f(p: botapi.abi.Pilot) { let g = order.Equal; botapi.abi.idle() }")
     Ok(())
 }
+
+@test
+fn floor_scales_up_down_and_preserves_pilots(root: Dir) -> Result[(), ()] waits {
+    let mut w = result.unwrap(roster.arena(root, 99))
+    for i in 0u64 .. roster.PREMADES { list.push(mut w.roster, int.truncate(i)) }
+    let Some(pilot_slot) = arena.spawn(mut w, 0, 42) else { return Error(()) }
+    if arena.set_floor(mut w, 12) != 12 { return Error(()) }
+    if w.floor != 12 || arena.live_count(w) != 13 { return Error(()) }
+    if arena.set_floor(mut w, 0) != 0 { return Error(()) }
+    if w.floor != 0 || arena.live_count(w) != 1 { return Error(()) }
+    if !w.bots[pilot_slot].live || w.bots[pilot_slot].client != 42 { return Error(()) }
+    if arena.set_floor(mut w, 250) != arena.MAX_FLOOR { return Error(()) }
+    if w.floor != arena.MAX_FLOOR || arena.live_count(w) != arena.MAX_FLOOR + 1 { return Error(()) }
+    Ok(())
+}

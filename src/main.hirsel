@@ -23,7 +23,7 @@ const FRAME_MAX: u64 = 262144
 
 type Blob: shareable + send { b: Bytes }
 type Out: send = Shared(Arc[Blob]) | Own(Bytes)
-type ClientMsg: send = Join(Sender[Out], Sender[u32]) | Leave(u32) | Input(u32, i8, i8, u8) | Spawn(u32, u8) | Auto(u32, bool) | Select(u32, u16) | Despawn(u32) | Token(u32, String)
+type ClientMsg: send = Join(Sender[Out], Sender[u32]) | Leave(u32) | Input(u32, i8, i8, u8) | Spawn(u32, u8) | Auto(u32, bool) | Select(u32, u16) | Despawn(u32) | Token(u32, String) | SetFloor(u32, u8)
 
 /// `owed` holds frames a client must not miss (a new design, its own READY);
 /// they go out in order before any further snapshot.
@@ -66,7 +66,9 @@ fn apply(mut w: arena.World, mut live: mcp_api.Live, mut lobby: Lobby, take msg:
             if lobby.next == 0 { lobby.next = 1 }
             let _ = channel.try_send(named, id)
             let _ = channel.try_send(tx, Own(wire.welcome(w, id)))
-            list.push(mut lobby.clients, Client(id: id, tx: take tx, alive: true, selected: arena.NOBODY, token: string.new(), owed: list.new(), owed_at: 0))
+            let mut owed: List[Bytes] = list.new()
+            list.push(mut owed, wire.floor_msg(w.floor, arena.MAX_FLOOR))
+            list.push(mut lobby.clients, Client(id: id, tx: take tx, alive: true, selected: arena.NOBODY, token: string.new(), owed: take owed, owed_at: 0))
         },
         Leave(id) => {
             arena.orphan(mut w, id)
@@ -101,6 +103,13 @@ fn apply(mut w: arena.World, mut live: mcp_api.Live, mut lobby: Lobby, take msg:
         },
         Token(id, take token) => {
             for i in 0 .. list.len(lobby.clients) { if lobby.clients[i].id == id { lobby.clients[i].token = string.from(token) } }
+        },
+        SetFloor(_id, want) => {
+            let now = arena.set_floor(mut w, int.widen(want))
+            let frame = wire.floor_msg(now, arena.MAX_FLOOR)
+            for i in 0 .. list.len(lobby.clients) {
+                list.push(mut lobby.clients[i].owed, std.http.copy_bytes(frame))
+            }
         },
     }
 }
@@ -389,6 +398,7 @@ fn decode(id: u32, b: Bytes) -> Option[ClientMsg] {
     if k == wire.TOKEN {
         if let Some(take token) = wire.token_of(b) { return Some(Token(id, take token)) }
     }
+    if k == wire.FLOOR && n >= 2 { return Some(SetFloor(id, b[1])) }
     None
 }
 
@@ -522,7 +532,7 @@ fn options(a: Args) -> Opts {
             i += 1
         }
     }
-    if o.bots > 200 { o.bots = 200 }
+    if o.bots > arena.MAX_FLOOR { o.bots = arena.MAX_FLOOR }
     if o.ticks < 100 { o.ticks = 100 }
     o
 }

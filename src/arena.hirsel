@@ -9,6 +9,7 @@
 
 pub const DT: f64 = 0.016666666666666666
 pub const MAX_BOTS: u64 = 256
+pub const MAX_FLOOR: u64 = 200
 pub const MAX_DEBRIS: u64 = 512
 pub const ARENA_R: f64 = 60.0
 pub const PAD_R: f64 = 7.0
@@ -1406,6 +1407,46 @@ fn hazards(mut w: World) {
         note(mut w, EV_HAZARD, TESLA, id16(zap_at), NOBODY, at, 0)
         hurt(mut w, zap_at, NOBODY, vec.v3(at.x, at.y, at.z + 1.0), 14.0)
     }
+}
+
+/// Sets the AI bot target population (clamped to `0..=MAX_FLOOR`), immediately
+/// withdrawing excess AI bots (never touching human-piloted bots) or spawning
+/// up to the new target from `roster`.
+pub fn set_floor(mut w: World, want: u64) -> u64 {
+    let target = if want > MAX_FLOOR { MAX_FLOOR } else { want }
+    w.floor = target
+    let mut ai: u64 = 0
+    for i in 0 .. MAX_BOTS { if w.bots[i].live && w.bots[i].client == 0 { ai += 1 } }
+    if ai > target {
+        let mut i: u64 = MAX_BOTS
+        while i > 0 && ai > target {
+            i -= 1
+            if w.bots[i].live && w.bots[i].client == 0 && w.bots[i].brain != CUSTOM {
+                w.bots[i].hit_by = NOBODY
+                scrap(mut w, i, WITHDRAWN)
+                ai -= 1
+            }
+        }
+        i = MAX_BOTS
+        while i > 0 && ai > target {
+            i -= 1
+            if w.bots[i].live && w.bots[i].client == 0 {
+                w.bots[i].hit_by = NOBODY
+                scrap(mut w, i, WITHDRAWN)
+                ai -= 1
+            }
+        }
+    } else if ai < target && list.len(w.roster) > 0 {
+        while ai < target {
+            let turn: u64 = int.widen(w.next_serial)
+            let design: u64 = int.widen(w.roster[turn % list.len(w.roster)])
+            match spawn(mut w, design, 0) {
+                Some(_) => { ai += 1 },
+                None => break,
+            }
+        }
+    }
+    target
 }
 
 /// Keeps the premade population at the floor, one arrival every few ticks.

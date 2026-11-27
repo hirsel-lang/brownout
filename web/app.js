@@ -2435,6 +2435,7 @@ function connect() {
       else if (k === wire.WELCOME) onWelcome(wire.welcome(ev.data));
       else if (k === wire.DESIGN) onDesign(wire.design(ev.data));
       else if (k === wire.READY) onReady(wire.ready(ev.data));
+      else if (k === wire.ARENA_FLOOR) onFloor(wire.arenaFloor(ev.data));
     } catch (err) {
       console.error('brownout: bad frame', err);
     }
@@ -3122,6 +3123,55 @@ $('mcp').addEventListener('pointerdown', (e) => { if (e.target === $('mcp')) clo
 $('btn-cam').addEventListener('click', toggleCam);
 $('btn-mute').addEventListener('click', () => sound.toggle());
 $('btn-clip').addEventListener('click', () => { if (clip) exitReplay(); else enterReplay(); });
+
+const FLOOR_PRESETS = [0, 1, 2, 4, 6, 12, 24, 40, 60, 100, 150, 200];
+const floorState = { value: -1, max: 200 };
+
+function paintFloor() {
+  const selEl = $('sel-floor');
+  const val = floorState.value >= 0 ? floorState.value : 60;
+  const max = floorState.max;
+  const opts = FLOOR_PRESETS.filter((n) => n <= max);
+  if (!opts.includes(max)) opts.push(max);
+  if (!opts.includes(val)) { opts.push(val); opts.sort((a, b) => a - b); }
+  const key = opts.join(',');
+  if (selEl.dataset.opts !== key) {
+    selEl.dataset.opts = key;
+    selEl.innerHTML = opts.map((n) => `<option value="${n}">${n}</option>`).join('');
+  }
+  selEl.value = String(val);
+  $('btn-floor-dec').disabled = val <= 0;
+  $('btn-floor-inc').disabled = val >= max;
+}
+
+function onFloor(f) {
+  const prev = floorState.value;
+  floorState.value = f.floor;
+  floorState.max = f.max;
+  paintFloor();
+  if (prev >= 0 && prev !== f.floor) toast(`AI bots: ${f.floor}`, '', 2000);
+}
+
+function setArenaFloor(next) {
+  const clamped = clamp(Math.round(next), 0, floorState.max);
+  send(wire.floor(clamped));
+  canvas.focus();
+}
+
+$('sel-floor').addEventListener('change', (e) => {
+  setArenaFloor(Number(e.target.value));
+  e.target.blur();
+});
+$('btn-floor-dec').addEventListener('click', () => {
+  const cur = floorState.value >= 0 ? floorState.value : Number($('sel-floor').value);
+  const prev = FLOOR_PRESETS.filter((n) => n < cur && n <= floorState.max).pop();
+  setArenaFloor(prev ?? 0);
+});
+$('btn-floor-inc').addEventListener('click', () => {
+  const cur = floorState.value >= 0 ? floorState.value : Number($('sel-floor').value);
+  const next = FLOOR_PRESETS.find((n) => n > cur && n <= floorState.max);
+  setArenaFloor(next ?? floorState.max);
+});
 
 // ---------------------------------------------------------------- replay
 

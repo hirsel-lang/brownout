@@ -75,7 +75,7 @@ fn wide(x: u32) -> u64 { int.widen(x) }
 pub fn fault_name(code: u8) -> String {
     if code == 0 { "ok" } else if code == 1 { "OutOfTime" } else if code == 2 { "Capacity" } else if code == 3 { "Division" }
     else if code == 4 { "Overflow" } else if code == 5 { "Bounds" } else if code == 6 { "Unwrap" } else if code == 7 { "Fail" }
-    else { "Cancelled" }
+    else if code == 8 { "Cancelled" } else { "Stack" }
 }
 
 pub fn cause_name(cause: u8) -> String {
@@ -1272,7 +1272,7 @@ fn rules_head(mut s: String) {
         string.push_u64(mut s, parts.chip_bytes(c))
         string.push(mut s, " |\n")
     }
-    string.push(mut s, "\nThe step budget is halved on the pad, halved again under an EMP pulse and again by the Tesla pylon. A tick that runs out of steps or bytes, divides by zero, overflows, indexes out of bounds or unwraps None is an ECU fault: the bot stalls for 1.5 s and keeps the Memory it had. Fault codes: 1 OutOfTime, 2 Capacity, 3 Division, 4 Overflow, 5 Bounds, 6 Unwrap, 7 Fail, 8 Cancelled.\n")
+    string.push(mut s, "\nThe step budget is halved on the pad, halved again under an EMP pulse and again by the Tesla pylon. A tick that runs out of steps, bytes or stack, divides by zero, overflows, indexes out of bounds or unwraps None is an ECU fault: the bot stalls for 1.5 s and keeps the Memory it had. Fault codes: 1 OutOfTime, 2 Capacity, 3 Division, 4 Overflow, 5 Bounds, 6 Unwrap, 7 Fail, 8 Cancelled, 9 Stack.\n")
 }
 
 fn rules_primer(mut s: String) {

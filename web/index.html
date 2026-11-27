@@ -14,6 +14,27 @@
 <header id="proof">
   <b class="brand">BROWNOUT</b>
   <span class="stat"><i>bots</i><b id="p-bots">–</b></span>
+  <label class="stat floor-ctrl" title="AI bot count (shared for everyone in the arena)">
+    <i>AI bots</i>
+    <span class="floor-row">
+      <button id="btn-floor-dec" type="button" aria-label="Fewer AI bots">−</button>
+      <select id="sel-floor" aria-label="AI bot count">
+        <option value="0">0</option>
+        <option value="1">1</option>
+        <option value="2">2</option>
+        <option value="4">4</option>
+        <option value="6">6</option>
+        <option value="12">12</option>
+        <option value="24">24</option>
+        <option value="40">40</option>
+        <option value="60" selected>60</option>
+        <option value="100">100</option>
+        <option value="150">150</option>
+        <option value="200">200</option>
+      </select>
+      <button id="btn-floor-inc" type="button" aria-label="More AI bots">+</button>
+    </span>
+  </label>
   <span class="stat"><i>parts</i><b id="p-parts">–</b></span>
   <span class="stat"><i>Hz</i><b id="p-hz">–</b></span>
   <span class="stat wide"><i>P50 / P99 / MAX µs</i><b id="p-lat">–</b></span>

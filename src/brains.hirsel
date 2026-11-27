@@ -36,6 +36,7 @@ pub const BOUNDS: u8 = 5
 pub const UNWRAP: u8 = 6
 pub const FAIL: u8 = 7
 pub const CANCELLED: u8 = 8
+pub const STACK: u8 = 9
 
 pub type Outcome { cmd: botapi.abi.Cmd, fault: u8, site: u64 }
 
@@ -71,6 +72,7 @@ fn first(causes: Causes) -> (u8, u64) {
             Cancelled => CANCELLED,
             Capacity(_) => CAPACITY,
             OutOfTime => OUT_OF_TIME,
+            Stack => STACK,
         }
         return (code, site_word(c.site))
     }
