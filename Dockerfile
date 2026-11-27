@@ -32,7 +32,7 @@ FROM scratch AS hirsel-toolchain
 COPY --from=toolchain-download /opt/hirsel/ /
 
 # ---- Build the Brownout server executable (pinned to /opt/hirsel/hirsel Exec profile) --
-FROM debian:bookworm-slim AS builder
+FROM ubuntu:24.04 AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=hirsel-toolchain / /opt/hirsel/
@@ -59,7 +59,7 @@ RUN mkdir -p /app/work/run \
       -o /out/brownout
 
 # ---- Runtime: native Hirsel executable, toolchain for Brain-Packs, and static client ---
-FROM debian:bookworm-slim
+FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=hirsel-toolchain / /opt/hirsel/
