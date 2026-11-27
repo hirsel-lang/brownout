@@ -76,7 +76,7 @@ fn first(causes: Causes) -> (u8, u64) {
 type Ran[M] = Result[Result[Result[Result[(botapi.abi.Cmd, M), Causes], Capacity], OutOfTime], Capacity]
 
 /// Flattens the four fences into the tick's result or the fault that ended it.
-fn settle[M](take r: Ran[M]) -> Result[(botapi.abi.Cmd, M), (u8, u64)] {
+fn settle[M: plain](take r: Ran[M]) -> Result[(botapi.abi.Cmd, M), (u8, u64)] {
     match take r {
         Ok(Ok(Ok(Ok(take v)))) => Ok(take v),
         Ok(Ok(Ok(Error(causes)))) => Error(first(causes)),

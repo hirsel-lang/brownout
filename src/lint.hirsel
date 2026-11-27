@@ -24,6 +24,7 @@ fn detail(why: String, token: String) -> String {
 fn quoted(b: Bytes, quote: u64, raw: bool, hashes: u64) -> Result[u64, String] {
     let mut i = quote + 1
     while i < list.len(b) && b[i] != 10 && b[i] != 13 {
+        if i - quote - 1 > 256 { return Error(string.from("ECU literal exceeds 256 bytes")) }
         if !raw && b[i] == 92 {
             i += 2
         } else if b[i] == b[quote] {
@@ -36,7 +37,7 @@ fn quoted(b: Bytes, quote: u64, raw: bool, hashes: u64) -> Result[u64, String] {
     Error(string.from("unterminated literal in ECU source"))
 }
 
-type Tokens { words: List[String], lines: List[u64], mate: List[u64], end: u64 }
+type Tokens { words: List[String], lines: List[u64], mate: List[u64], parent: List[u64], end: u64 }
 
 fn opens(s: String) -> bool { s == "(" || s == "[" || s == "{" }
 
@@ -54,8 +55,8 @@ fn tokenize(src: String) -> Result[Tokens, String] {
         let c = b[i]
         let start = i
         i += 1
-        if c == 10 { line += 1; continue }
-        if c == 32 || c == 9 || c == 13 { continue }
+        if c == 10 || c == 13 { line += 1; continue }
+        if c == 32 || c == 9 { continue }
         if c == 47 && i < n && b[i] == 47 {
             while i < n && b[i] != 10 && b[i] != 13 { i += 1 }
             continue
@@ -74,7 +75,25 @@ fn tokenize(src: String) -> Result[Tokens, String] {
         }
         if name_byte(c) {
             while i < n && name_byte(b[i]) { i += 1 }
+            if digit(c) {
+                if i + 1 < n && b[i] == 46 && digit(b[i + 1]) {
+                    i += 2
+                    while i < n && name_byte(b[i]) { i += 1 }
+                }
+                if i + 1 < n && (b[i - 1] == b'e' || b[i - 1] == b'E')
+                    && (b[i] == b'+' || b[i] == b'-') && digit(b[i + 1])
+                    && !(i > start + 1 && b[start + 1] == b'x') {
+                    i += 2
+                    while i < n && name_byte(b[i]) { i += 1 }
+                }
+            }
             let word = string.slice(src, start, i)
+            if word == "b" && i < n && (b[i] == 34 || b[i] == 39) {
+                i = quoted(b, i, false, 0)?
+                list.push(mut words, "<literal>")
+                list.push(mut lines, line)
+                continue
+            }
             if word == "r" || word == "br" {
                 let mut j = i
                 while j < n && b[j] == 35 { j += 1 }
@@ -97,8 +116,11 @@ fn tokenize(src: String) -> Result[Tokens, String] {
     for pad in 0u64 .. 5 { list.push(mut words, ""); list.push(mut lines, 0) }
     let mut mate: List[u64] = list.new()
     list.fill(mut mate, list.len(words), 0)
+    let mut parent: List[u64] = list.new()
+    list.fill(mut parent, list.len(words), 0)
     let mut stack: List[u64] = list.new()
     for at in 1 .. end {
+        if list.len(stack) > 0 { parent[at] = stack[list.len(stack) - 1] }
         let w = words[at]
         if opens(w) { list.push(mut stack, at) }
         if w == ")" || w == "]" || w == "}" {
@@ -111,7 +133,7 @@ fn tokenize(src: String) -> Result[Tokens, String] {
         }
     }
     if list.len(stack) > 0 { return Error(string.from("unclosed ECU delimiter")) }
-    Ok(Tokens(words: take words, lines: take lines, mate: take mate, end: end))
+    Ok(Tokens(words: take words, lines: take lines, mate: take mate, parent: take parent, end: end))
 }
 
 type Function { name: String, params: u64, body: u64, calls: List[u64] }
@@ -121,7 +143,9 @@ fn declarations(t: Tokens) -> Result[Program, String] {
     let mut p = Program(functions: list.new(), ids: map.new())
     for i in 1 .. t.end {
         let w = t.words[i]
-        if w == "foreign" || w == "waits" || w == "scoped" || w == "resource" {
+        if w == "foreign" || w == "waits" || w == "scoped" || w == "resource"
+            || w == "clone" || w == "clone_in" || w == "region" || w == "isolate" || w == "bound"
+            || w == "build_in" || w == "build_stream_in" || w == "provide" || w == "runtime" || w == "target" {
             return Error(detail("forbidden ECU keyword: ", w))
         }
         if w != "fn" { continue }
@@ -143,7 +167,7 @@ fn declarations(t: Tokens) -> Result[Program, String] {
 }
 
 fn safe_module(s: String) -> bool {
-    s == "abi" || s == "float" || s == "int" || s == "option" || s == "result"
+    s == "float" || s == "int" || s == "option" || s == "result"
         || s == "order" || s == "bool" || s == "char"
 }
 
@@ -218,16 +242,33 @@ fn path_allowed(t: Tokens, i: u64, bindings: List[Binding]) -> bool {
     let name = t.words[i]
     let mut last = i + 2
     while t.words[last + 1] == "." && identifier(t.words[last + 2]) { last += 2 }
-    if name == "botapi" { return last == i + 4 && t.words[i + 2] == "abi" }
-    if safe_module(name) { return last == i + 2 }
-    // Hirsel has no methods. A dotted call on the same line needs an allowed module,
-    // even when an identically named binding occurred earlier in the source.
     let same_line_call = t.words[last + 1] == "(" && t.lines[last + 1] == t.lines[last]
+    let member = t.words[last]
+    if name == "botapi" || safe_module(name) {
+        if name == "botapi" {
+            if last != i + 4 || t.words[i + 2] != "abi" { return false }
+        } else if last != i + 2 { return false }
+        if (name == "int" && member == "parse")
+            || (name == "float" && (member == "parse32" || member == "parse64")) { return false }
+        return same_line_call || member == "Pilot" || member == "Sense" || member == "Cmd"
+            || member == "Contact" || member == "Ok" || member == "Error" || member == "Some"
+            || member == "None" || member == "Less" || member == "Equal" || member == "Greater"
+    }
+    // Hirsel has no methods, but field reads may chain on a visible binding.
     !same_line_call && local(bindings, name, i)
 }
 
-fn small_count(s: String) -> bool {
-    match (int.parse(s): Result[u64, ParseError]) { Ok(n) => n <= 32, Error(_) => false }
+// Return a value outside the allowed range for invalid decimal counts.
+fn inline_count(s: String) -> u64 {
+    let digits = string.as_bytes(s)
+    if list.len(digits) == 0 { return 33 }
+    let mut n: u64 = 0
+    for c in digits {
+        if !digit(c) { return 33 }
+        n = n * 10 + int.widen(c - b'0')
+        if n > 32 { return 33 }
+    }
+    n
 }
 
 // Count only top-level items: commas inside a field type or array element
@@ -241,7 +282,7 @@ fn items_fit(t: Tokens, open: u64) -> bool {
         if items > 32 { return false }
         while i < close && t.words[i] != "," {
             if t.words[open] == "[" && t.words[i] == ";" {
-                return i + 2 == close && small_count(t.words[i + 1])
+                return i + 2 == close && inline_count(t.words[i + 1]) <= 32
             }
             if opens(t.words[i]) { i = t.mate[i] }
             i += 1
@@ -251,32 +292,355 @@ fn items_fit(t: Tokens, open: u64) -> bool {
     true
 }
 
-fn type_fits(t: Tokens, start: u64) -> bool {
+fn scalar_end(t: Tokens, start: u64) -> u64 {
+    let mut at = start
+    if t.words[at] == "-" { at += 1 }
+    let word = t.words[at]
+    if string.byte_len(word) > 0 && digit(string.as_bytes(word)[0]) { return at + 1 }
+    if at == start && (word == "<literal>" || word == "true" || word == "false") { return at + 1 }
+    start
+}
+
+fn literal_const(t: Tokens, start: u64) -> bool {
     let mut i = start + 2
-    if t.words[i] == "[" { i = t.mate[i] + 1 }
-    if t.words[i] == ":" {
+    while i < t.end && t.words[i] != "=" {
+        if opens(t.words[i]) { i = t.mate[i] }
+        else if t.words[i] == "const" || t.words[i] == "fn" || t.words[i] == "type" { return false }
         i += 1
-        while identifier(t.words[i]) || t.words[i] == "+" { i += 1 }
     }
-    if t.words[i] == "{" { return items_fit(t, i) }
-    if t.words[i] == "=" {
+    if i == t.end { return false }
+    i += 1
+    if t.words[i] == "[" {
+        let close = t.mate[i]
         i += 1
-        loop {
-            if t.words[i] == "|" { i += 1 }
-            if !identifier(t.words[i]) { break }
-            i += 1
-            if t.words[i] == "(" {
-                if !items_fit(t, i) { return false }
-                i = t.mate[i] + 1
+        while i < close {
+            let end = scalar_end(t, i)
+            if end == i { return false }
+            i = end
+            if i == close { break }
+            if t.words[i] == ";" {
+                if i + 2 != close || inline_count(t.words[i + 1]) > 32 { return false }
+                break
             }
-            if t.words[i] != "|" { break }
+            if t.words[i] != "," { return false }
+            i += 1
         }
+        i = close + 1
+    } else {
+        let end = scalar_end(t, i)
+        if end == i { return false }
+        i = end
+    }
+    let next = t.words[i]
+    i == t.end || next == ";" || next == "@" || next == "const" || next == "pub"
+        || next == "fn" || next == "cold" || next == "type"
+}
+
+// A declaration is sized once its dependencies are known. Each named layer
+// contributes at least one level, so two passes suffice even in reverse order.
+type Layout { size: u64, align: u64, depth: u64, has_tuple: bool, has_inline: bool }
+type Measure { shape: Layout, end: u64 }
+type Types { headers: Map[String, u64], shapes: Map[String, Layout] }
+
+fn scalar(size: u64, align: u64) -> Layout {
+    Layout(size: size, align: align, depth: 0, has_tuple: false, has_inline: false)
+}
+
+fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+fn padded(n: u64, align: u64) -> u64 { ((n + align - 1) / align) * align }
+
+fn include(mut total: Layout, field: Layout, variant: bool) {
+    total.size = if variant { larger(total.size, field.size) } else { padded(total.size, field.align) + field.size }
+    total.align = larger(total.align, field.align)
+    total.depth = larger(total.depth, field.depth)
+    total.has_tuple = total.has_tuple || field.has_tuple
+    total.has_inline = total.has_inline || field.has_inline
+}
+
+fn measured(shape: Layout, end: u64) -> Result[Measure, String] {
+    if shape.size > 1024 { return Error(string.from("ECU type exceeds 1024 bytes")) }
+    if shape.depth > 2 { return Error(string.from("ECU type nesting exceeds two levels")) }
+    Ok(Measure(shape: shape, end: end))
+}
+
+// Only numeric bounds establish a width for an open type parameter.
+fn parameter(t: Tokens, params: u64, name: String) -> Option[u64] {
+    if params == 0 { return None }
+    let mut i = params + 1
+    while i < t.mate[params] {
+        let first = i
+        let mut width: u64 = 0
+        while i < t.mate[params] && t.words[i] != "," {
+            if i > first && (t.words[i] == "integer" || t.words[i] == "float") { width = 8 }
+            i += 1
+        }
+        if t.words[first] == name { return Some(width) }
+        i += 1
+    }
+    None
+}
+
+fn builtin_size(name: String) -> u64 {
+    if name == "bool" || name == "u8" || name == "i8" { 1 }
+    else if name == "u16" || name == "i16" { 2 }
+    else if name == "u32" || name == "i32" || name == "f32" || name == "char" { 4 }
+    else if name == "u64" || name == "i64" || name == "f64" { 8 }
+    else { 0 }
+}
+
+fn fields(t: Tokens, types: Types, params: u64, open: u64, level: u64, tuple: bool) -> Result[Layout, String] {
+    let close = t.mate[open]
+    let record = t.words[open] == "{"
+    let mut i = open + 1
+    let mut total = scalar(0, 1)
+    let mut n: u64 = 0
+    while i < close {
+        n += 1
+        if n > 32 || (tuple && n > 16) { return Error(string.from("too many ECU fields or tuple elements")) }
+        if record && t.words[i] == "removed" { i += 1 }
+        if !tuple && identifier(t.words[i]) && t.words[i + 1] == ":" { i += 2 }
+        else if record { return Error(string.from("expected a named ECU record field")) }
+        let part = expression_size(t, types, params, i, level)?
+        if tuple && part.shape.has_tuple { return Error(string.from("nested tuple in ECU type")) }
+        include(mut total, part.shape, false)
+        i = part.end
+        if record && t.words[i] == "=" { i = scalar_end(t, i + 1) }
+        if i < close {
+            if t.words[i] == "," { i += 1 }
+            else if !record || t.lines[i - 1] == t.lines[i] { return Error(string.from("expected ECU field separator")) }
+        }
+    }
+    total.size = padded(total.size, total.align)
+    if tuple { total.has_tuple = true }
+    Ok(total)
+}
+
+// Parentheses around a single type add no storage. Peel them iteratively
+// so a long sequence of grouping parentheses never recurses on the host.
+fn ungroup(t: Tokens, start: u64) -> u64 {
+    let mut at = start
+    while t.words[at] == "(" && at + 1 < t.mate[at] {
+        let mut i = at + 1
+        while i < t.mate[at] && t.words[i] != "," {
+            if opens(t.words[i]) { i = t.mate[i] }
+            i += 1
+        }
+        if i != t.mate[at] { break }
+        at += 1
+    }
+    at
+}
+
+fn expression_size(t: Tokens, types: Types, params: u64, start: u64, level: u64) -> Result[Measure, String] {
+    if level > 2 { return Error(string.from("ECU type nesting exceeds two levels")) }
+    let at = ungroup(t, start)
+    let m = atom_size(t, types, params, at, level)?
+    if at == start { return Ok(m) }
+    if m.end != t.mate[at - 1] { return Error(string.from("invalid parenthesized ECU type")) }
+    measured(m.shape, t.mate[start] + 1)
+}
+
+fn atom_size(t: Tokens, types: Types, params: u64, at: u64, level: u64) -> Result[Measure, String] {
+    let name = t.words[at]
+    if name == "(" {
+        if t.mate[at] == at + 1 { return measured(scalar(0, 1), at + 2) }
+        let mut shape = fields(t, types, params, at, level + 1, true)?
+        shape.depth += 1
+        return measured(shape, t.mate[at] + 1)
+    }
+    if let Some(width) = parameter(t, params, name) {
+        if width == 0 { return Error(detail("unbounded ECU type parameter: ", name)) }
+        return measured(scalar(width, width), at + 1)
+    }
+    if name == "Inline" || name == "Option" || name == "Result" {
+        let open = at + 1
+        if t.words[open] != "[" { return Error(detail("missing ECU type arguments: ", name)) }
+        let close = t.mate[open]
+        let first = expression_size(t, types, params, open + 1, level + 1)?
+        let mut shape = first.shape
+        if name == "Inline" {
+            if first.end + 2 != close || t.words[first.end] != "," {
+                return Error(string.from("Inline requires a literal count of at most 32"))
+            }
+            let count = inline_count(t.words[first.end + 1])
+            if count > 32 { return Error(string.from("Inline requires a literal count of at most 32")) }
+            if params != 0 {
+                for i in open + 1 .. first.end {
+                    if let Some(_) = parameter(t, params, t.words[i]) {
+                        return Error(string.from("Inline element contains a type parameter"))
+                    }
+                }
+            }
+            if shape.has_inline || shape.size > 32 {
+                return Error(string.from("Inline requires a concrete element of at most 32 bytes without Inline fields"))
+            }
+            shape.size *= count
+            shape.has_inline = true
+        } else {
+            if name == "Result" {
+                if t.words[first.end] != "," { return Error(string.from("expected two Result arguments")) }
+                let second = expression_size(t, types, params, first.end + 1, level + 1)?
+                if second.end != close { return Error(string.from("unexpected Result argument")) }
+                include(mut shape, second.shape, true)
+            } else if first.end != close { return Error(string.from("unexpected Option argument")) }
+            shape.align = 8
+            shape.size = 8 + padded(shape.size, 8)
+        }
+        shape.depth += 1
+        return measured(shape, close + 1)
+    }
+    if name == "botapi" && t.words[at + 1] == "." && t.words[at + 2] == "abi" && t.words[at + 3] == "." {
+        let member = t.words[at + 4]
+        let mut shape = scalar(0, 8)
+        // Pilot has two runs of bool fields. Cmd has an eight-bool array.
+        // Sense contains an Inline of records, already three aggregate levels.
+        if member == "Pilot" { shape.size = padded(bytes[botapi.abi.Pilot] + 7, 8) }
+        else if member == "Contact" { shape.size = bytes[botapi.abi.Contact] }
+        else if member == "Cmd" { shape.size = padded(bytes[botapi.abi.Cmd], 8); shape.has_inline = true }
+        else if member == "Sense" { return Error(string.from("Sense exceeds ECU type nesting")) }
+        else { return Error(detail("unknown ECU ABI type: ", member)) }
+        shape.depth = if shape.has_inline { 2 } else { 1 }
+        return measured(shape, at + 5)
+    }
+    if let Some(header) = option.copied(map.get(types.headers, name)) {
+        let Some(base) = option.copied(map.get(types.shapes, name)) else {
+            return Error(detail("cyclic, unresolved or over-depth ECU type: ", name))
+        }
+        let mut shape = base
+        let mut end = at + 1
+        if t.words[header + 2] == "[" {
+            if t.words[end] != "[" { return Error(detail("missing ECU type arguments: ", name)) }
+            let close = t.mate[end]
+            end += 1
+            while end < close {
+                let arg = expression_size(t, types, params, end, level + 1)?
+                shape.depth = larger(shape.depth, arg.shape.depth + 1)
+                end = arg.end
+                if end != close && t.words[end] != "," { return Error(string.from("expected ECU type argument separator")) }
+                if end < close { end += 1 }
+            }
+            end = close + 1
+        }
+        return measured(shape, end)
+    }
+    let width = builtin_size(name)
+    if width == 0 { return Error(detail("unknown ECU type size: ", name)) }
+    measured(scalar(width, width), at + 1)
+}
+
+fn definition_size(t: Tokens, types: Types, start: u64) -> Result[Measure, String] {
+    let mut i = start + 2
+    let mut params: u64 = 0
+    if t.words[i] == "[" { params = i; i = t.mate[i] + 1 }
+    if t.words[i] == ":" {
+        i += 2
+        while t.words[i] == "+" { i += 2 }
+    }
+    let mut shape = scalar(0, 1)
+    if t.words[i] == "{" {
+        shape = fields(t, types, params, i, 1, false)?
+        i = t.mate[i] + 1
+    } else if t.words[i] == "=" {
+        i += 1
+        if t.words[i] == "removed" || (identifier(t.words[i]) && (t.words[i + 1] == "|" || t.words[i + 1] == "(")) {
+            loop {
+                if t.words[i] == "removed" { i += 1 }
+                if !identifier(t.words[i]) { return Error(string.from("expected ECU variant name")) }
+                i += 1
+                if t.words[i] == "(" {
+                    let payload = fields(t, types, params, i, 1, false)?
+                    include(mut shape, payload, true)
+                    i = t.mate[i] + 1
+                }
+                if t.words[i] != "|" { break }
+                i += 1
+            }
+            shape.align = 8
+            shape.size = 8 + padded(shape.size, 8)
+        } else {
+            let alias = expression_size(t, types, params, i, 0)?
+            shape = alias.shape
+            if !map.contains(types.headers, t.words[ungroup(t, i)]) && shape.depth > 0 { return Ok(alias) }
+            i = alias.end
+        }
+    } else if i < t.end && t.words[i] != ";" && t.words[i] != "pub" && t.words[i] != "type"
+        && t.words[i] != "fn" && t.words[i] != "const" && t.words[i] != "@" {
+        return Error(string.from("unsupported ECU type declaration"))
+    }
+    shape.depth += 1
+    measured(shape, i)
+}
+
+fn type_table(t: Tokens) -> Result[Types, String] {
+    let mut types = Types(headers: map.new(), shapes: map.new())
+    let mut defs: List[u64] = list.new()
+    for i in 1 .. t.end {
+        if t.words[i] == "type" {
+            let name = t.words[i + 1]
+            if name == "Option" || name == "Result" || name == "Inline" { return Error(detail("reserved ECU type name: ", name)) }
+            if map.contains(types.headers, name) { return Error(detail("duplicate ECU type: ", name)) }
+            map.insert(mut types.headers, string.from(name), i)
+            list.push(mut defs, i)
+        }
+    }
+    for pass in 0u64 .. 2 {
+        for i in defs {
+            let name = t.words[i + 1]
+            if map.contains(types.shapes, name) { continue }
+            match definition_size(t, types, i) {
+                Ok(m) => { map.insert(mut types.shapes, string.from(name), m.shape) },
+                Error(take e) => { if pass == 1 { return Error(take e) } }
+            }
+        }
+    }
+    Ok(take types)
+}
+
+// Explicit Inline annotations are checked by expression_size and Hirsel checks
+// each initializer against them. For inferred arrays, require element sizes
+// the profile can prove directly from a literal or a checked constructor.
+fn array_literal(t: Tokens, open: u64) -> bool {
+    let prev = t.words[open - 1]
+    if prev == "return" || prev == "break" || prev == "in" || prev == "take" || prev == "mut"
+        || prev == "if" || prev == "while" || prev == "match" || prev == "steps" { return true }
+    let parent = t.words[t.parent[open]]
+    if parent != "(" && parent != "[" && t.lines[open - 1] != t.lines[open] { return true }
+    if identifier(prev) || prev == "<literal>" || prev == ")" || prev == "]" || prev == "}" { return false }
+    true
+}
+
+fn array_elements_fit(t: Tokens, types: Types, functions: Map[String, u64], open: u64) -> bool {
+    if open >= 4 && t.words[open - 1] == "=" {
+        let annotation = open - 2
+        if t.words[annotation] == "]" {
+            let args = t.mate[annotation]
+            if args >= 3 && t.words[args - 1] == "Inline" && t.words[args - 2] == ":" { return true }
+        } else if t.words[annotation - 1] == ":" && map.contains(types.shapes, t.words[annotation]) { return true }
+    }
+    let close = t.mate[open]
+    let mut i = open + 1
+    while i < close {
+        let end = scalar_end(t, i)
+        if end != i { i = end }
+        else if t.words[i + 1] == "(" {
+            if map.contains(functions, t.words[i]) { return false }
+            let Some(decl) = option.copied(map.get(types.headers, t.words[i])) else { return false }
+            if t.words[decl + 2] != "{" { return false }
+            let Some(shape) = option.copied(map.get(types.shapes, t.words[i])) else { return false }
+            if shape.has_inline || shape.size > 32 || shape.depth > 1 { return false }
+            i = t.mate[i + 1] + 1
+        } else { return false }
+        if i == close || t.words[i] == ";" { return true }
+        if t.words[i] != "," { return false }
+        i += 1
     }
     true
 }
 
-fn scan(t: Tokens, mut p: Program) -> Result[(), String] {
+fn scan(t: Tokens, types: Types, mut p: Program) -> Result[(), String] {
     let mut next_fn: u64 = 0
+    let mut params: u64 = 0
+    let mut constants: u64 = 0
     let mut scopes: List[u64] = list.new()
     list.push(mut scopes, t.end)
     let mut bindings: List[Binding] = list.new()
@@ -303,14 +667,20 @@ fn scan(t: Tokens, mut p: Program) -> Result[(), String] {
             bind_local(t, i, scopes[list.len(scopes) - 1], mut bindings)
         }
         if w == "match" { bind_match(t, i, scopes[list.len(scopes) - 1], mut bindings) }
-        if w == "type" && !type_fits(t, i) { return Error(detail("type exceeds 32 fields: ", t.words[i + 1])) }
-        if w == "[" && !items_fit(t, i) { return Error(string.from("inline array exceeds 32 elements or has a nonliteral count")) }
-        if w == "Inline" && t.words[i + 1] == "[" {
-            let close = t.mate[i + 1]
-            if close < i + 5 || t.words[close - 2] != "," || !small_count(t.words[close - 1]) {
-                return Error(string.from("Inline requires a literal count of at most 32"))
+        if w == "type" || w == "fn" { params = if t.words[i + 2] == "[" { i + 2 } else { 0 } }
+        if w == "const" {
+            params = 0
+            constants += 1
+            if constants > 16 { return Error(string.from("ECU exceeds 16 constants")) }
+            if !literal_const(t, i) { return Error(string.from("ECU const requires a scalar or array literal")) }
+        }
+        if w == "[" {
+            if !items_fit(t, i) { return Error(string.from("inline array exceeds 32 elements or has a nonliteral count")) }
+            if array_literal(t, i) && !array_elements_fit(t, types, p.ids, i) {
+                return Error(string.from("inferred array needs a bounded element or an explicit Inline type"))
             }
         }
+        if w == "Inline" && t.words[i + 1] == "[" { let _ = expression_size(t, types, params, i, 0)? }
         if t.words[i - 1] == "." || !identifier(w) { continue }
         if t.words[i + 1] == "." && identifier(t.words[i + 2]) && !path_allowed(t, i, bindings) {
             return Error(detail("module outside ECU allowlist: ", w))
@@ -361,7 +731,8 @@ fn inspect_source(src: String) -> Result[(), String] {
     if string.byte_len(src) > MAX_SOURCE { return Error(string.from("ECU source exceeds 32768 bytes")) }
     let t = tokenize(src)?
     let mut p = declarations(t)?
-    scan(t, mut p)?
+    let types = type_table(t)?
+    scan(t, types, mut p)?
     acyclic(p)
 }
 

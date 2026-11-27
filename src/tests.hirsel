@@ -53,9 +53,10 @@ fn premade_ecu_profiles(root: Dir) -> Result[(), ()] waits {
             checked += 1
         }
     }
+    // Relative Dir grants point at an empty scratch directory under hirsel test.
     if checked == 0 {
         accepts("pub type Memory { inverted: u64 }\npub fn boot() -> Memory { Memory(inverted: 0) }\npub fn tick(pilot: botapi.abi.Pilot, s: botapi.abi.Sense, m: Memory) -> (botapi.abi.Cmd, Memory) {\n    let mut cmd = botapi.abi.idle()\n    let inverted = if s.upside_down { m.inverted + 1 } else { 0 }\n    cmd.fire[0] = float.ge(s.ready[0], 1.0) && (inverted > 10 || pilot.a)\n    cmd.left = pilot.throttle + pilot.steer\n    cmd.right = pilot.throttle - pilot.steer\n    (cmd, Memory(inverted: inverted))\n}\n")
-    }
+    } else if checked != roster.PREMADES { fail("incomplete premade ECU directory") }
     Ok(())
 }
 
@@ -140,5 +141,138 @@ fn ecu_limits_source_bytes_before_lexing() -> Result[(), ()] {
     accepts(code)
     string.push(mut code, "!")
     if list.len(lint.check(code)) == 0 { fail("ECU accepted a 32769-byte source") }
+    Ok(())
+}
+
+@test
+fn ecu_literal_bytes_and_parsers() -> Result[(), ()] {
+    refuses("fn f() { int.parse(\"123\") }")
+    refuses("fn f() { float.parse32(\"1\") }")
+    refuses("fn f() { float.parse64(\"1\") }")
+    let mut body = string.new()
+    for _i in 0u64 .. 128 { string.push(mut body, "é") }
+    for prefix in ["\"", "r##\""] {
+        let ending = if prefix == "\"" { "\" }" } else { "\"## }" }
+        let mut code = string.from("fn f() { ")
+        string.push(mut code, prefix)
+        string.push(mut code, body)
+        let mut over = string.from(code)
+        string.push(mut code, ending)
+        accepts(code)
+        string.push(mut over, "x")
+        string.push(mut over, ending)
+        refuses(over)
+    }
+    let mut escaped = string.from("fn f() { b\"")
+    for _i in 0u64 .. 128 { string.push(mut escaped, "\\n") }
+    string.push(mut escaped, "x\" }")
+    refuses(escaped)
+    Ok(())
+}
+
+fn push_fields(mut code: String, count: u64, kind: String) {
+    for i in 0 .. count {
+        string.push(mut code, "\nf")
+        string.push_u64(mut code, i)
+        string.push(mut code, ": ")
+        string.push(mut code, kind)
+    }
+}
+
+@test
+fn ecu_transitive_record_and_inline_sizes() -> Result[(), ()] {
+    refuses("type M { a: Inline[Inline[u64, 8], 8] }")
+    refuses("fn f() { let a = [[0; 2]; 2] }")
+    refuses("fn f() { let row = [0; 2]; let grid = [row, row] }")
+    accepts("fn f(x: u64) { let a: Inline[u64, 2] = [x, x] }")
+    accepts("type Pair { x: u64, y: u64 } fn f() { let p = [Pair(x: 0, y: 1); 2] }")
+    refuses("type M { a: Inline[Row, 1] } type Row { a: Inline[u8, 1] }")
+    refuses("fn f(x: Inline[Wide, 1]) {} type Wide { a: u64, b: u64, c: u64, d: u64, e: u8 }")
+    refuses("type Wrap[T] { a: Inline[T, 32] }")
+    refuses("fn f[T: integer](x: Inline[T, 2]) {}")
+    refuses("fn f[T: integer](x: Inline[(T), 2]) {}")
+    accepts("type Counter[T: integer] { a: T, b: T } type Pair = Counter[u16]")
+    let mut code = string.from("type R1 {")
+    push_fields(mut code, 32, "u64")
+    string.push(mut code, "\n} type R2 {")
+    let mut exact = string.from(code)
+    push_fields(mut exact, 4, "R1")
+    let mut over = string.from(exact)
+    string.push(mut over, "\nfifth: R1 }")
+    refuses(over)
+    string.push(mut exact, "\n}")
+    accepts(exact)
+    push_fields(mut code, 32, "R1")
+    string.push(mut code, "\n} type R3 {")
+    push_fields(mut code, 32, "R2")
+    string.push(mut code, "\n}")
+    refuses(code)
+    refuses("type Outer { x: Middle } type Middle { x: Inner } type Inner { x: u8 }")
+    refuses("type A = B type B = A")
+    refuses("type Loop = Stop | More(Loop)")
+    accepts("type R2 { a: R1 } type R1 { a: u64 }")
+    Ok(())
+}
+
+@test
+fn ecu_tuple_and_variant_sizes() -> Result[(), ()] {
+    let mut items = string.new()
+    for i in 0u64 .. 16 { if i > 0 { string.push(mut items, ",") }; string.push(mut items, "u64") }
+    let mut small = string.from("type Big = (")
+    string.push(mut small, items)
+    let mut big = string.from(small)
+    string.push(mut small, ")")
+    accepts(small)
+    string.push(mut big, ",u64,u64,u64,u64)")
+    refuses(big)
+    refuses("type Big = A((u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8,u8))")
+    accepts("type V = A((u64, u64)) | B")
+    accepts("type Pair = ((u64), u64)")
+    refuses("type V = A(((u64, u64), u64))")
+    refuses("type T0 = (u64,u64) type T1 = (T0,T0) type T2 = (T1,T1) type T3 = (T2,T2)")
+    refuses("type V = A(Inline[u64,32], Inline[u64,32], Inline[u64,32], Inline[u64,32]) | B")
+    Ok(())
+}
+
+@test
+fn ecu_const_initializers_and_count() -> Result[(), ()] {
+    refuses("const N: u64 = helper()\nfn helper() -> u64 { 2 }")
+    refuses("const N: u64 =\n{ 2 }")
+    refuses("const N: u64 = 1\n + 1")
+    accepts("const N: f64 = -1.25e-2\nconst A: Inline[u8, 3] = [1, 2, 3]\nconst B: Inline[u8, 2] = [0; 2]")
+    let mut constants = string.new()
+    for i in 0u64 .. 16 {
+        string.push(mut constants, "const C")
+        string.push_u64(mut constants, i)
+        string.push(mut constants, ": u8 = 0\n")
+    }
+    accepts(constants)
+    string.push(mut constants, "const LAST: u8 = 0")
+    refuses(constants)
+    Ok(())
+}
+
+@test
+fn ecu_runtime_names_and_module_function_values() -> Result[(), ()] {
+    refuses("fn f(x: u64) { clone(x) }")
+    refuses("fn f() { clone_in(x) }")
+    refuses("fn f() { region {} }")
+    refuses("fn f() { bound bytes 1 { 0 } }")
+    refuses("fn f() { isolate(g) }")
+    refuses("fn f() { build_in(x) }")
+    refuses("fn f() { build_stream_in(x) }")
+    refuses("fn f() { provide.random() }")
+    refuses("fn f() { runtime.root_limit() }")
+    refuses("fn f() { target.unsupported(\"x\") }")
+    refuses("fn f() { abi.idle() }")
+    for path in ["botapi.abi.idle", "float.abs", "int.saturating_add", "option.copied",
+        "result.unwrap", "order.reverse", "bool.toggle", "char.from_u32"] {
+        let mut code = string.from("fn f() { let g = ")
+        string.push(mut code, path)
+        string.push(mut code, "\n() }")
+        refuses(code)
+    }
+    refuses("fn f() { let g = botapi.abi.idle; g() }")
+    accepts("fn f(p: botapi.abi.Pilot) { let g = order.Equal; botapi.abi.idle() }")
     Ok(())
 }
