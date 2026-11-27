@@ -13,8 +13,13 @@
 
 <header id="proof">
   <b class="brand">BROWNOUT</b>
+  <span id="room-pill" class="room-pill" hidden>
+    <b id="room-label">PRIVATE</b>
+    <button id="btn-room-copy" type="button" title="Copy invite link for friends">Copy Invite</button>
+    <button id="btn-room-leave" type="button" title="Return to the main public arena">Public</button>
+  </span>
   <span class="stat"><i>bots</i><b id="p-bots">–</b></span>
-  <label class="stat floor-ctrl" title="AI bot count (shared for everyone in the arena)">
+  <label id="floor-ctrl" class="stat floor-ctrl" title="AI bot count (shared for everyone in this private arena)" hidden>
     <i>AI bots</i>
     <span class="floor-row">
       <button id="btn-floor-dec" type="button" aria-label="Fewer AI bots">−</button>
@@ -27,7 +32,7 @@
         <option value="12">12</option>
         <option value="24">24</option>
         <option value="40">40</option>
-        <option value="60" selected>60</option>
+        <option value="60">60</option>
         <option value="100">100</option>
         <option value="150">150</option>
         <option value="200">200</option>
@@ -41,6 +46,7 @@
   <span class="stat hot"><i>ECU faults</i><b id="p-faults">–</b></span>
   <span class="claim">0 containers · 0 Wasm · 1 Hirsel box</span>
   <span class="grow"></span>
+  <button id="btn-arena" title="Create a private arena with custom AI bot count and invite link">Create Arena</button>
   <button id="btn-cam" title="Tab: switch between follow cam and orbital god-view">Follow cam</button>
   <button id="btn-clip" title="C: replay the last 8 seconds">Clip 8s</button>
   <button id="btn-mcp">Custom Bot (MCP)</button>
@@ -170,6 +176,66 @@
         <pre id="mcp-abi" class="code tall">loading…</pre>
       </div>
     </div>
+  </div>
+</div>
+
+<div id="arena-modal" class="modal" hidden>
+  <div class="sheet sheet-sm" role="dialog" aria-modal="true" aria-labelledby="arena-modal-title">
+    <button class="x" id="arena-close" aria-label="Close">×</button>
+    <h2 id="arena-modal-title">Create Private Arena</h2>
+    <p class="lede">Spin up an isolated arena in the same Hirsel box for you and your friends. Pick the AI bot count, add an optional passcode, and share the invite link. Empty arenas close after 10 minutes.</p>
+    <form id="arena-form" class="form">
+      <label class="field">
+        <span>Arena name <em>optional</em></span>
+        <input id="ar-name" type="text" maxlength="32" placeholder="Friday 1v1" autocomplete="off">
+      </label>
+      <div class="field">
+        <span>AI bots <b id="ar-bots-val">0</b></span>
+        <div class="presets" id="ar-presets">
+          <button type="button" data-bots="0" class="on">0 (PvP)</button>
+          <button type="button" data-bots="2">2</button>
+          <button type="button" data-bots="6">6</button>
+          <button type="button" data-bots="12">12</button>
+          <button type="button" data-bots="24">24</button>
+          <button type="button" data-bots="60">60</button>
+          <button type="button" data-bots="120">120</button>
+          <button type="button" data-bots="200">200</button>
+        </div>
+        <input id="ar-bots" type="number" min="0" max="200" value="0">
+      </div>
+      <label class="field">
+        <span>Passcode <em>optional · friends enter this when joining</em></span>
+        <input id="ar-pass" type="text" maxlength="32" placeholder="Leave blank for open invite link" autocomplete="off">
+      </label>
+      <label class="check">
+        <input id="ar-hazards" type="checkbox" checked>
+        <span>Arena hazards on (Kicker, Turntable, Magnet, Tesla)</span>
+      </label>
+      <p id="ar-err" class="form-err" hidden></p>
+      <div class="form-actions">
+        <button type="submit" id="ar-submit" class="primary">Create &amp; Enter Arena</button>
+        <button type="button" id="ar-cancel">Cancel</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div id="join-modal" class="modal" hidden>
+  <div class="sheet sheet-sm" role="dialog" aria-modal="true" aria-labelledby="join-modal-title">
+    <h2 id="join-modal-title">Join Private Arena</h2>
+    <p id="join-sub" class="lede"></p>
+    <form id="join-form" class="form">
+      <label id="join-pass-wrap" class="field">
+        <span>Passcode</span>
+        <input id="join-pass" type="password" maxlength="32" placeholder="Enter arena passcode" autocomplete="off">
+      </label>
+      <p id="join-err" class="form-err" hidden></p>
+      <div class="form-actions">
+        <button type="submit" id="join-submit" class="primary">Join Arena</button>
+        <button type="button" id="join-create" hidden>Create New Arena</button>
+        <button type="button" id="join-public">Go to Public Arena</button>
+      </div>
+    </form>
   </div>
 </div>
 

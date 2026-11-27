@@ -26,7 +26,13 @@ pub type Job: send = Check(String, String, Sender[Reply]) | Drill(String, String
 /// A started pack and the design it was built for, handed to the arena task.
 pub type Install: send { id: u64, blueprint: String, token: String, pack: u64, link: pack.Link, reply: Sender[bool] }
 
-pub type ToWorld: send = Fit(Install) | Census(Sender[List[u64]]) | Report(String, Sender[String])
+/// Request from HTTP to create a private arena in the arena task.
+pub type RoomCreate: send { name: String, bots: u64, passcode: String, hazards: bool, reply: Sender[Result[String, (u16, String)]] }
+
+/// Request from HTTP to inspect a private arena by code.
+pub type RoomLookup: send { code: String, reply: Sender[Option[String]] }
+
+pub type ToWorld: send = Fit(Install) | Census(Sender[List[u64]]) | Report(String, Sender[String]) | CreateRoom(RoomCreate) | LookupRoom(RoomLookup)
 
 /// What a request handler holds: the two queues, a clock, the read-only site
 /// and the work directory custom bots are published from.
@@ -96,7 +102,7 @@ pub type Tally { token: String, name: String, since: u64, deaths: u64, cause: u8
 
 /// The arena task's half of the custom bots: who deployed each design, each
 /// pack's channel pair, and the tick each pack was last asked.
-pub type Live { tallies: List[Tally], links: List[Option[pack.Link]], sent: List[u64], seen: u64 }
+pub type Live { tallies: List[Tally], blueprints: List[String], links: List[Option[pack.Link]], sent: List[u64], seen: u64 }
 
 pub type Landed { id: u64, token: String, name: String }
 
@@ -107,7 +113,38 @@ pub fn new() -> Live {
         list.push(mut links, None)
         list.push(mut sent, 0)
     }
-    Live(tallies: list.new(), links: take links, sent: take sent, seen: 0)
+    Live(tallies: list.new(), blueprints: list.new(), links: take links, sent: take sent, seen: 0)
+}
+
+/// Validates and parses an `Install` against `l`.
+pub fn parse_fit(l: Live, id: u64, blueprint: String, p: u64) -> Option[parts.Design] {
+    if id < roster.PREMADES || id - roster.PREMADES > list.len(l.tallies) || p >= pack.MAX_PACKS { return None }
+    match parts.parse(blueprint) {
+        Ok(take d) => Some(take d),
+        Error(_) => None,
+    }
+}
+
+/// Records an installed custom design and its Brain-Pack link in `l`.
+pub fn record_fit(mut l: Live, id: u64, blueprint: String, token: String, name: String, p: u64, take link: pack.Link, tick: u64) {
+    let k = id - roster.PREMADES
+    let t = Tally(token: string.from(token), name: string.from(name), since: tick, deaths: 0, cause: 0, died: 0, score: 0, kills: 0, faults: 0, fault: 0, site: 0, fault_tick: 0)
+    if k == list.len(l.tallies) {
+        list.push(mut l.tallies, take t)
+        list.push(mut l.blueprints, string.from(blueprint))
+    } else {
+        l.tallies[k] = take t
+        l.blueprints[k] = string.from(blueprint)
+    }
+    l.links[p] = Some(take link)
+    l.sent[p] = 0
+}
+
+/// The custom design id deployed by `token`, if any.
+pub fn design_of_token(l: Live, token: String) -> Option[u64] {
+    let mut k: u64 = NONE
+    for i in 0 .. list.len(l.tallies) { if l.tallies[i].token == token { k = i } }
+    if k == NONE { None } else { Some(roster.PREMADES + k) }
 }
 
 /// Applies every answer the packs have ready. Call before the arena step.
@@ -220,6 +257,8 @@ pub fn handle(mut w: arena.World, mut l: Live, take m: ToWorld) -> Option[Landed
             let _ = channel.try_send(reply, report(w, l, token))
             None
         },
+        CreateRoom(_) => None,
+        LookupRoom(_) => None,
     }
 }
 

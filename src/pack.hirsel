@@ -335,15 +335,17 @@ fn low32(x: u64) -> u32 { if x > 4294967295 { 4294967295 } else { int.truncate(x
 pub fn pack_of(design: u64, base: u64) -> u64 { (design - base) / PACK_BOTS }
 pub fn slot_of(design: u64, base: u64) -> u64 { (design - base) % PACK_BOTS }
 
-/// The tick frame for pack `p`: every call the arena raised this tick for a
-/// bot whose design lives there, with the bot's Memory. None when there is
-/// nothing to ask.
-pub fn request(w: arena.World, base: u64, p: u64) -> Option[Bytes] {
+/// Starts an empty tick frame buffer. Pair with `append_asks` and `finish_frame`.
+pub fn start_frame() -> Bytes {
     let mut b: Bytes = list.with_capacity(2048)
     list.put_word_le(mut b, 0u32)
     list.push(mut b, 1u8)
     list.push(mut b, 0u8)
-    let mut n: u8 = 0
+    b
+}
+
+/// Appends every call `w` raised this tick for pack `p` into `b`, updating `n`.
+pub fn append_asks(w: arena.World, base: u64, p: u64, mut b: Bytes, mut n: u8) {
     for k in 0 .. list.len(w.asks) {
         let a = view w.asks[k]
         let design: u64 = int.widen(a.design)
@@ -393,11 +395,26 @@ pub fn request(w: arena.World, base: u64, p: u64) -> Option[Bytes] {
         for i in 0 .. list.len(mem) { list.push(mut b, mem[i]) }
         n += 1
     }
+}
+
+/// Seals a tick frame built with `start_frame` / `append_asks`. None when empty.
+pub fn finish_frame(take b0: Bytes, n: u8) -> Option[Bytes] {
     if n == 0 { return None }
+    let mut b = take b0
     b[5] = n
     let total = low32(list.len(b) - 4)
     list.set_word_le(mut b, 0, total)
     Some(take b)
+}
+
+/// The tick frame for pack `p`: every call the arena raised this tick for a
+/// bot whose design lives there, with the bot's Memory. None when there is
+/// nothing to ask.
+pub fn request(w: arena.World, base: u64, p: u64) -> Option[Bytes] {
+    let mut b = start_frame()
+    let mut n: u8 = 0
+    append_asks(w, base, p, mut b, mut n)
+    finish_frame(take b, n)
 }
 
 /// Gives the arena a pack's answers. False when the frame is not a whole

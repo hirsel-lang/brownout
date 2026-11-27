@@ -2421,13 +2421,79 @@ function onSnapshot(s) {
   else live.offset += (want - live.offset) * 0.08;
 }
 
+const ROOM_PASS_PREFIX = 'brownout.room.pw.';
+const sessionStore = {
+  get: (k) => { try { return sessionStorage.getItem(k) || ''; } catch { return ''; } },
+  set: (k, v) => { try { if (v) sessionStorage.setItem(k, v); else sessionStorage.removeItem(k); } catch { /* private mode */ } },
+};
+function readUrlArena() {
+  const raw = new URLSearchParams(location.search).get('arena') || '';
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
+}
+function setUrlArena(code) {
+  const url = new URL(location.href);
+  if (code) url.searchParams.set('arena', code);
+  else url.searchParams.delete('arena');
+  history.replaceState(null, '', url.pathname + url.search);
+}
+
+const roomState = {
+  targetCode: readUrlArena(),
+  passcode: '',
+  code: '',
+  name: 'Public Arena',
+  isPrivate: false,
+  locked: false,
+  canSetFloor: false,
+  hazards: true,
+  floor: -1,
+  max: 200,
+  rejected: false,
+};
+roomState.passcode = roomState.targetCode ? sessionStore.get(ROOM_PASS_PREFIX + roomState.targetCode) : '';
+
+let reconnectTimer = 0;
+
+function switchArena(code, passcode = '') {
+  const clean = String(code ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
+  roomState.targetCode = clean;
+  roomState.passcode = passcode;
+  roomState.floor = -1;
+  roomState.rejected = false;
+  if (clean && passcode) sessionStore.set(ROOM_PASS_PREFIX + clean, passcode);
+  setUrlArena(clean);
+  $('join-modal').hidden = true;
+  clearTimeout(reconnectTimer);
+  if (ws) {
+    const old = ws;
+    ws = null;
+    old.onclose = null;
+    old.onerror = null;
+    old.onmessage = null;
+    old.close();
+  }
+  me.slot = NOBODY; me.ecu = null;
+  live.buf.length = 0; live.fired = -1; live.offset = null;
+  held.clear(); mouseBits = 0;
+  connect();
+}
+
 function connect() {
+  clearTimeout(reconnectTimer);
+  roomState.rejected = false;
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${scheme}://${location.host}/hirsel`, wire.SUBPROTOCOL);
-  ws.binaryType = 'arraybuffer';
-  ws.onopen = () => { ws.send(wire.hello()); $('link').textContent = ''; if (sel.slot !== NOBODY) ws.send(wire.select(sel.slot)); };
-  ws.onmessage = (ev) => {
-    if (!(ev.data instanceof ArrayBuffer)) return;
+  const sock = new WebSocket(`${scheme}://${location.host}/hirsel`, wire.SUBPROTOCOL);
+  ws = sock;
+  sock.binaryType = 'arraybuffer';
+  $('link').textContent = roomState.targetCode ? `joining arena ${roomState.targetCode}…` : 'connecting…';
+  sock.onopen = () => {
+    if (ws !== sock) return;
+    sock.send(wire.hello(roomState.targetCode, roomState.passcode));
+    $('link').textContent = '';
+    if (sel.slot !== NOBODY) sock.send(wire.select(sel.slot));
+  };
+  sock.onmessage = (ev) => {
+    if (ws !== sock || !(ev.data instanceof ArrayBuffer)) return;
     try {
       const k = wire.kind(ev.data);
       if (k === wire.SNAPSHOT) onSnapshot(wire.snapshot(ev.data));
@@ -2435,18 +2501,24 @@ function connect() {
       else if (k === wire.WELCOME) onWelcome(wire.welcome(ev.data));
       else if (k === wire.DESIGN) onDesign(wire.design(ev.data));
       else if (k === wire.READY) onReady(wire.ready(ev.data));
-      else if (k === wire.ARENA_FLOOR) onFloor(wire.arenaFloor(ev.data));
+      else if (k === wire.ARENA_INFO) onArenaInfo(wire.arenaInfo(ev.data));
+      else if (k === wire.ARENA_ERR) onArenaErr(wire.arenaErr(ev.data));
     } catch (err) {
       console.error('brownout: bad frame', err);
     }
   };
-  ws.onclose = () => {
-    $('link').textContent = 'link lost · reconnecting';
+  sock.onclose = () => {
+    if (ws !== sock) return;
     me.slot = NOBODY; me.ecu = null;
     held.clear(); mouseBits = 0;
-    setTimeout(connect, 1500);
+    if (roomState.rejected) {
+      $('link').textContent = '';
+      return;
+    }
+    $('link').textContent = 'link lost · reconnecting';
+    reconnectTimer = setTimeout(connect, 1500);
   };
-  ws.onerror = () => {};
+  sock.onerror = () => {};
 }
 
 function onWelcome(w) {
@@ -2585,10 +2657,12 @@ const DRIVE_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDow
 window.addEventListener('keydown', (e) => {
   sound.arm();
   if (e.ctrlKey || e.metaKey || e.altKey) return;
-  const modal = !$('mcp').hidden;
+  const modal = !$('mcp').hidden || !$('arena-modal').hidden || !$('join-modal').hidden;
   if (e.code === 'Escape') {
     e.preventDefault();
-    if (modal) closeModal();
+    if (!$('arena-modal').hidden) closeArenaModal();
+    else if (!$('mcp').hidden) closeModal();
+    else if (!$('join-modal').hidden) return;
     else if (clip) exitReplay();
     else if (me.slot !== NOBODY) send(wire.despawn());
     else if (sel.slot !== NOBODY) select(NOBODY);
@@ -3125,12 +3199,24 @@ $('btn-mute').addEventListener('click', () => sound.toggle());
 $('btn-clip').addEventListener('click', () => { if (clip) exitReplay(); else enterReplay(); });
 
 const FLOOR_PRESETS = [0, 1, 2, 4, 6, 12, 24, 40, 60, 100, 150, 200];
-const floorState = { value: -1, max: 200 };
 
-function paintFloor() {
+function paintRoom() {
+  const pill = $('room-pill');
+  const floorCtrl = $('floor-ctrl');
+  pill.hidden = !roomState.isPrivate;
+  floorCtrl.hidden = !roomState.canSetFloor;
+  if (roomState.isPrivate) {
+    const lock = roomState.locked ? 'LOCKED · ' : '';
+    const title = roomState.name && roomState.name !== `Arena ${roomState.code}` ? `${roomState.name} (${roomState.code})` : roomState.code;
+    $('room-label').textContent = `${lock}${title}`;
+    document.title = `${roomState.name || roomState.code} · Brownout`;
+  } else {
+    document.title = 'Brownout: robot combat in one Hirsel box';
+  }
+  if (!roomState.canSetFloor) return;
   const selEl = $('sel-floor');
-  const val = floorState.value >= 0 ? floorState.value : 60;
-  const max = floorState.max;
+  const val = roomState.floor >= 0 ? roomState.floor : 0;
+  const max = roomState.max;
   const opts = FLOOR_PRESETS.filter((n) => n <= max);
   if (!opts.includes(max)) opts.push(max);
   if (!opts.includes(val)) { opts.push(val); opts.sort((a, b) => a - b); }
@@ -3144,16 +3230,64 @@ function paintFloor() {
   $('btn-floor-inc').disabled = val >= max;
 }
 
-function onFloor(f) {
-  const prev = floorState.value;
-  floorState.value = f.floor;
-  floorState.max = f.max;
-  paintFloor();
-  if (prev >= 0 && prev !== f.floor) toast(`AI bots: ${f.floor}`, '', 2000);
+function onArenaInfo(info) {
+  const prevFloor = roomState.floor;
+  const prevCode = roomState.code;
+  roomState.floor = info.floor;
+  roomState.max = info.max;
+  roomState.isPrivate = info.isPrivate;
+  roomState.locked = info.locked;
+  roomState.canSetFloor = info.canSetFloor;
+  roomState.hazards = info.hazards;
+  roomState.code = info.code;
+  roomState.name = info.name;
+  $('join-modal').hidden = true;
+  if (info.isPrivate && info.code) {
+    setUrlArena(info.code);
+    if (roomState.passcode) sessionStore.set(ROOM_PASS_PREFIX + info.code, roomState.passcode);
+  }
+  paintRoom();
+  if (prevCode === info.code && prevFloor >= 0 && prevFloor !== info.floor) {
+    toast(`AI bots: ${info.floor}`, '', 2000);
+  }
+}
+
+function onArenaErr(err) {
+  roomState.rejected = true;
+  const code = roomState.targetCode;
+  const isMissing = err.reason === wire.ERR.NOT_FOUND;
+  if (err.reason === wire.ERR.BAD_PASS && code) sessionStore.set(ROOM_PASS_PREFIX + code, '');
+  $('join-modal-title').textContent = isMissing ? `Arena ${code} Not Found` : `Private Arena ${code}`;
+  $('join-sub').textContent = isMissing
+    ? 'This arena does not exist or closed after 10 minutes empty.'
+    : 'Enter the passcode shared by the arena creator to join.';
+  $('join-pass-wrap').hidden = isMissing;
+  $('join-submit').hidden = isMissing;
+  $('join-create').hidden = !isMissing;
+  const errEl = $('join-err');
+  if (err.reason === wire.ERR.BAD_PASS || err.reason === wire.ERR.FULL) {
+    errEl.textContent = err.message || 'Could not join arena.';
+    errEl.hidden = false;
+  } else {
+    errEl.hidden = true;
+  }
+  $('join-modal').hidden = false;
+  release();
+  if (!isMissing) {
+    $('join-pass').value = '';
+    setTimeout(() => $('join-pass').focus(), 20);
+    fetch(`/api/arenas/${encodeURIComponent(code)}`).then((r) => r.ok ? r.json() : null).then((meta) => {
+      if (meta && meta.exists && !$('join-modal').hidden) {
+        $('join-modal-title').textContent = `Join "${meta.name}"`;
+        $('join-sub').textContent = `Code ${meta.code} · ${meta.bots} AI bots · ${meta.players} online · passcode required.`;
+      }
+    }).catch(() => {});
+  }
 }
 
 function setArenaFloor(next) {
-  const clamped = clamp(Math.round(next), 0, floorState.max);
+  if (!roomState.canSetFloor) return;
+  const clamped = clamp(Math.round(next), 0, roomState.max);
   send(wire.floor(clamped));
   canvas.focus();
 }
@@ -3163,14 +3297,102 @@ $('sel-floor').addEventListener('change', (e) => {
   e.target.blur();
 });
 $('btn-floor-dec').addEventListener('click', () => {
-  const cur = floorState.value >= 0 ? floorState.value : Number($('sel-floor').value);
-  const prev = FLOOR_PRESETS.filter((n) => n < cur && n <= floorState.max).pop();
+  const cur = roomState.floor >= 0 ? roomState.floor : Number($('sel-floor').value);
+  const prev = FLOOR_PRESETS.filter((n) => n < cur && n <= roomState.max).pop();
   setArenaFloor(prev ?? 0);
 });
 $('btn-floor-inc').addEventListener('click', () => {
-  const cur = floorState.value >= 0 ? floorState.value : Number($('sel-floor').value);
-  const next = FLOOR_PRESETS.find((n) => n > cur && n <= floorState.max);
-  setArenaFloor(next ?? floorState.max);
+  const cur = roomState.floor >= 0 ? roomState.floor : Number($('sel-floor').value);
+  const next = FLOOR_PRESETS.find((n) => n > cur && n <= roomState.max);
+  setArenaFloor(next ?? roomState.max);
+});
+
+// Create Arena modal
+function syncCreateBots(v) {
+  const n = clamp(Math.round(Number(v) || 0), 0, 200);
+  $('ar-bots').value = String(n);
+  $('ar-bots-val').textContent = String(n);
+  for (const b of document.querySelectorAll('#ar-presets button')) {
+    b.classList.toggle('on', Number(b.dataset.bots) === n);
+  }
+}
+function openArenaModal() {
+  $('ar-err').hidden = true;
+  $('arena-modal').hidden = false;
+  release();
+  setTimeout(() => $('ar-name').focus(), 20);
+}
+function closeArenaModal() {
+  $('arena-modal').hidden = true;
+  canvas.focus();
+}
+$('btn-arena').addEventListener('click', openArenaModal);
+$('arena-close').addEventListener('click', closeArenaModal);
+$('ar-cancel').addEventListener('click', closeArenaModal);
+$('arena-modal').addEventListener('pointerdown', (e) => { if (e.target === $('arena-modal')) closeArenaModal(); });
+for (const b of document.querySelectorAll('#ar-presets button')) {
+  b.addEventListener('click', () => syncCreateBots(b.dataset.bots));
+}
+$('ar-bots').addEventListener('input', (e) => syncCreateBots(e.target.value));
+
+$('arena-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const btn = $('ar-submit');
+  const errEl = $('ar-err');
+  errEl.hidden = true;
+  btn.disabled = true;
+  const name = $('ar-name').value.trim();
+  const bots = clamp(Math.round(Number($('ar-bots').value) || 0), 0, 200);
+  const passcode = $('ar-pass').value.trim();
+  const hazards = $('ar-hazards').checked;
+  try {
+    const res = await fetch('/api/arenas', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, bots, passcode, hazards }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    closeArenaModal();
+    $('ar-name').value = '';
+    $('ar-pass').value = '';
+    switchArena(data.code, passcode);
+    const invite = `${location.origin}/?arena=${encodeURIComponent(data.code)}`;
+    const copied = await copyText(invite);
+    toast(copied ? `Arena ${data.code} ready — invite link copied!` : `Arena ${data.code} ready — click Copy Invite to share.`, '', 4500);
+  } catch (err) {
+    errEl.textContent = err.message || 'Could not create arena.';
+    errEl.hidden = false;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('btn-room-copy').addEventListener('click', async () => {
+  if (!roomState.code) return;
+  const invite = `${location.origin}/?arena=${encodeURIComponent(roomState.code)}`;
+  if (await copyText(invite)) flashLabel($('btn-room-copy'), 'Copied!');
+  canvas.focus();
+});
+$('btn-room-leave').addEventListener('click', () => {
+  switchArena('');
+  toast('Back in Public Arena', '', 2000);
+});
+
+$('join-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const pw = $('join-pass').value.trim();
+  if (!pw) {
+    $('join-err').textContent = 'Please enter the passcode.';
+    $('join-err').hidden = false;
+    return;
+  }
+  switchArena(roomState.targetCode, pw);
+});
+$('join-public').addEventListener('click', () => switchArena(''));
+$('join-create').addEventListener('click', () => {
+  $('join-modal').hidden = true;
+  openArenaModal();
 });
 
 // ---------------------------------------------------------------- replay

@@ -2,7 +2,8 @@
 // No DOM: the browser client and tools/verify.mjs both import this file.
 
 export const HELLO = 1, INPUT = 2, SPAWN = 3, AUTO = 4, SELECT = 5, PING = 6, DESPAWN = 7, TOKEN = 8, FLOOR = 9;
-export const WELCOME = 0x10, SNAPSHOT = 0x11, OWN = 0x12, DESIGN = 0x13, READY = 0x14, ARENA_FLOOR = 0x15;
+export const WELCOME = 0x10, SNAPSHOT = 0x11, OWN = 0x12, DESIGN = 0x13, READY = 0x14, ARENA_INFO = 0x15, ARENA_ERR = 0x16;
+export const ERR = { NOT_FOUND: 1, NEED_PASS: 2, BAD_PASS: 3, FULL: 4 };
 export const NOBODY = 0xffff;
 export const SUBPROTOCOL = 'hirsel.4';
 
@@ -13,7 +14,18 @@ export const KIND = { CORE: 0, LIGHT: 1, WEDGE: 2, HEAVY: 3, WHEEL: 4, RAM: 5, F
 export const KIND_NAMES = ['Core', 'LightFrame', 'Wedge', 'HeavySteel', 'GripWheel', 'Ram', 'Flipper', 'EmpPulse', 'VerticalDrum', 'HorizontalBar', 'Radar', 'Axe'];
 export const FLAG = { HUMAN: 1, AUTO: 2, STALLED: 4, BROWNED: 8, ON_PAD: 16, EMP: 32, ZAP: 64, TURTLE: 128 };
 
-export const hello = () => new Uint8Array([HELLO, 66, 82, 1]);
+export function hello(code = '', passcode = '') {
+  const c = String(code ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
+  const p = String(passcode ?? '').slice(0, 64);
+  if (!c) return new Uint8Array([HELLO, 66, 82, 1]);
+  const enc = new TextEncoder();
+  const cb = enc.encode(c), pb = enc.encode(p);
+  const out = new Uint8Array(6 + cb.length + pb.length);
+  out[0] = HELLO; out[1] = 66; out[2] = 82; out[3] = 1;
+  out[4] = cb.length; out.set(cb, 5);
+  out[5 + cb.length] = pb.length; out.set(pb, 6 + cb.length);
+  return out;
+}
 const clamp8 = (x) => Math.max(-127, Math.min(127, Math.round(x * 127))) & 0xff;
 export const input = (throttle, steer, buttons) => new Uint8Array([INPUT, clamp8(throttle), clamp8(steer), buttons & 0xff]);
 export const spawn = (design) => new Uint8Array([SPAWN, design]);
@@ -98,12 +110,29 @@ export function ready(buf) {
   return o;
 }
 
-// The arena's current AI bot target and cap.
-export function arenaFloor(buf) {
+// The arena's identity, flags, AI bot target and cap.
+export function arenaInfo(buf) {
   const r = new Reader(buf);
   r.u8();
-  const o = { floor: r.u8(), max: r.u8() };
-  if (!r.done) throw new Error('floor: trailing bytes');
+  const floor = r.u8(), max = r.u8(), flags = r.u8();
+  const code = r.text(), name = r.text();
+  if (!r.done) throw new Error('arenaInfo: trailing bytes');
+  return {
+    floor, max,
+    isPrivate: (flags & 1) !== 0,
+    locked: (flags & 2) !== 0,
+    canSetFloor: (flags & 4) !== 0,
+    hazards: (flags & 8) !== 0,
+    code, name,
+  };
+}
+
+// Rejected join to a private arena.
+export function arenaErr(buf) {
+  const r = new Reader(buf);
+  r.u8();
+  const o = { reason: r.u8(), message: r.text() };
+  if (!r.done) throw new Error('arenaErr: trailing bytes');
   return o;
 }
 

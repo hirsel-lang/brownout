@@ -3,7 +3,7 @@
 // checked end to end by `tools/verify.mjs`.
 //
 // Client to server, first byte is the kind:
-//   1 Hello   ['B', 'R', version]
+//   1 Hello   ['B', 'R', version]                      public arena, or + [code_len, code, pw_len, pw]
 //   2 Input   [throttle i8, steer i8, buttons u8]      bit 0 action 1, bit 1 action 2
 //   3 Spawn   [design u8]                              a premade or a deployed custom design
 //   4 Auto    [on u8]
@@ -11,15 +11,16 @@
 //   6 Ping
 //   7 Despawn
 //   8 Token   [len u8, token]                          this player's MCP bearer token
-//   9 Floor   [count u8]                               set the arena AI bot target (clamped to MAX_FLOOR)
+//   9 Floor   [count u8]                               set private arena AI bot target
 //
 // Server to client:
 //   0x10 Welcome   once, the arena and every design
 //   0x11 Snapshot  20 Hz, shared by all clients
 //   0x12 Own       20 Hz, this client's bot and the selected bot's telemetry
-//   0x13 Design    [id u8, design]  a custom design was deployed or updated
-//   0x14 Ready     [id u8, name]    to the tabs of the player whose deploy it was
-//   0x15 Floor     [floor u8, max u8]  current AI bot target and cap
+//   0x13 Design    [id u8, design]                     a custom design was deployed or updated
+//   0x14 Ready     [id u8, name]                       to the tabs of the player whose deploy it was
+//   0x15 Info      [floor u8, max u8, flags u8, code, name]  arena identity & AI bot target
+//   0x16 Error     [reason u8, msg]                    rejected join (not found / passcode / full)
 
 pub const VERSION: u8 = 1
 pub const HELLO: u8 = 1
@@ -36,7 +37,16 @@ pub const SNAPSHOT: u8 = 0x11
 pub const OWN: u8 = 0x12
 pub const DESIGN: u8 = 0x13
 pub const READY: u8 = 0x14
-pub const ARENA_FLOOR: u8 = 0x15
+pub const ARENA_INFO: u8 = 0x15
+pub const ARENA_ERR: u8 = 0x16
+
+pub const ERR_NOT_FOUND: u8 = 1
+pub const ERR_NEED_PASS: u8 = 2
+pub const ERR_BAD_PASS: u8 = 3
+pub const ERR_FULL: u8 = 4
+
+/// Parsed Hello frame: empty `code` joins the public arena.
+pub type Hello { code: String, passcode: String }
 
 /// Server proof numbers shown in the client's telemetry bar.
 pub type Metrics { hz10: u16, p50: u32, p99: u32, max: u32 }
@@ -146,12 +156,49 @@ pub fn ready(id: u64, name: String) -> Bytes {
     b
 }
 
-/// The current AI bot target and cap.
-pub fn floor_msg(floor: u64, max_floor: u64) -> Bytes {
-    let mut b: Bytes = list.with_capacity(3)
-    list.push(mut b, ARENA_FLOOR)
+/// Parses a Hello frame: `[1, 'B', 'R', 1]` for the public arena, or
+/// `[1, 'B', 'R', 1, code_len, code..., pw_len, pw...]` for a private arena.
+pub fn parse_hello(b: Bytes) -> Option[Hello] {
+    let n = list.len(b)
+    if !(n >= 4 && b[0] == HELLO && b[1] == 66 && b[2] == 82 && b[3] == VERSION) { return None }
+    if n == 4 { return Some(Hello(code: string.new(), passcode: string.new())) }
+    if n < 6 { return None }
+    let clen: u64 = int.widen(b[4])
+    if clen > 16 || 5 + clen >= n { return None }
+    let plen: u64 = int.widen(b[5 + clen])
+    if plen > 64 || 6 + clen + plen != n { return None }
+    let mut cb: Bytes = list.with_capacity(clen)
+    for i in 0 .. clen { list.push(mut cb, b[5 + i]) }
+    let mut pb: Bytes = list.with_capacity(plen)
+    for i in 0 .. plen { list.push(mut pb, b[6 + clen + i]) }
+    let Ok(take code) = string.from_utf8(take cb) else { return None }
+    let Ok(take passcode) = string.from_utf8(take pb) else { return None }
+    Some(Hello(code: take code, passcode: take passcode))
+}
+
+/// The current arena's identity, flags, AI bot target and cap.
+pub fn arena_info(floor: u64, max_floor: u64, is_private: bool, locked: bool, can_set_floor: bool, hazards: bool, code: String, name: String) -> Bytes {
+    let mut b: Bytes = list.with_capacity(64)
+    list.push(mut b, ARENA_INFO)
     list.push(mut b, u8of(floor))
     list.push(mut b, u8of(max_floor))
+    let mut flags: u8 = 0
+    if is_private { flags = flags | 1 }
+    if locked { flags = flags | 2 }
+    if can_set_floor { flags = flags | 4 }
+    if hazards { flags = flags | 8 }
+    list.push(mut b, flags)
+    text(mut b, code)
+    text(mut b, name)
+    b
+}
+
+/// Sent before closing when a private arena join is refused.
+pub fn arena_err(reason: u8, msg: String) -> Bytes {
+    let mut b: Bytes = list.with_capacity(64)
+    list.push(mut b, ARENA_ERR)
+    list.push(mut b, reason)
+    text(mut b, msg)
     b
 }
 

@@ -20,18 +20,50 @@ const TICK_NS: u64 = 16666667
 const RING: u64 = 600
 const STREAM_BYTES: u64 = 1048576
 const FRAME_MAX: u64 = 262144
+const MAX_PRIVATE_ROOMS: u64 = 8
+const MAX_PRIVATE_BOTS: u64 = 200
+const ROOM_IDLE_TICKS: u64 = 36000
+const PACK_PATIENCE: u64 = 30
+const NONE_IDX: u64 = 0xffffffffffffffff
 
 type Blob: shareable + send { b: Bytes }
 type Out: send = Shared(Arc[Blob]) | Own(Bytes)
-type ClientMsg: send = Join(Sender[Out], Sender[u32]) | Leave(u32) | Input(u32, i8, i8, u8) | Spawn(u32, u8) | Auto(u32, bool) | Select(u32, u16) | Despawn(u32) | Token(u32, String) | SetFloor(u32, u8)
+type JoinAck: send = Joined(u32, u32) | Denied
+type ClientMsg: send =
+    Join(Sender[Out], Sender[JoinAck], String, String)
+    | Leave(u32, u32)
+    | Input(u32, u32, i8, i8, u8)
+    | Spawn(u32, u32, u8)
+    | Auto(u32, u32, bool)
+    | Select(u32, u32, u16)
+    | Despawn(u32, u32)
+    | Token(u32, u32, String)
+    | SetFloor(u32, u32, u8)
 
-/// `owed` holds frames a client must not miss (a new design, its own READY);
-/// they go out in order before any further snapshot.
+/// `owed` holds frames a client must not miss (a new design, its own READY,
+/// arena info); they go out in order before any further snapshot.
 type Client { id: u32, tx: Sender[Out], alive: bool, selected: u16, token: String, owed: List[Bytes], owed_at: u64 }
 
-type Lobby { clients: List[Client], next: u32 }
+type Lobby { clients: List[Client] }
 
-type WorldArgs: send { rx: Receiver[ClientMsg], mcp: Receiver[mcp_api.ToWorld], clock: Clock, root: Dir, floor: u64, out: Stdout }
+/// One live arena inside the server: `rooms[0]` is always the public arena,
+/// followed by up to `MAX_PRIVATE_ROOMS` on-demand private arenas.
+type Room {
+    id: u32,
+    code: String,
+    name: String,
+    passcode: String,
+    private: bool,
+    w: arena.World,
+    lobby: Lobby,
+    idle_ticks: u64,
+    ring: List[u32],
+    metrics: wire.Metrics,
+    second_ns: u64,
+    seen: u64
+}
+
+type WorldArgs: send { rx: Receiver[ClientMsg], mcp: Receiver[mcp_api.ToWorld], clock: Clock, random: Random, root: Dir, floor: u64, out: Stdout }
 
 fn say(out: Stdout, s: String) waits {
     let mut line = string.from(s)
@@ -58,58 +90,220 @@ fn measure(ring: List[u32], n: u64, hz10: u16) -> wire.Metrics {
     wire.Metrics(hz10: hz10, p50: sorted[n / 2], p99: sorted[n * 99 / 100], max: sorted[n - 1])
 }
 
-fn apply(mut w: arena.World, mut live: mcp_api.Live, mut lobby: Lobby, take msg: ClientMsg) {
+fn norm_code(s: String) -> String {
+    let b = string.as_bytes(s)
+    let mut out: Bytes = list.with_capacity(16)
+    for i in 0 .. list.len(b) {
+        if list.len(out) >= 16 { break }
+        let c = b[i]
+        if c >= 97 && c <= 122 { list.push(mut out, c - 32) }
+        else if (c >= 65 && c <= 90) || (c >= 48 && c <= 57) { list.push(mut out, c) }
+    }
+    match string.from_utf8(take out) { Ok(take res) => take res, Error(_) => string.new() }
+}
+
+fn clean_text(s: String, max_len: u64) -> String {
+    let b = string.as_bytes(s)
+    let mut lo: u64 = 0
+    let mut hi: u64 = list.len(b)
+    while lo < hi && (b[lo] == 32 || b[lo] == 9 || b[lo] == 10 || b[lo] == 13) { lo += 1 }
+    while hi > lo && (b[hi - 1] == 32 || b[hi - 1] == 9 || b[hi - 1] == 10 || b[hi - 1] == 13) { hi -= 1 }
+    let mut out: Bytes = list.with_capacity(max_len)
+    for i in lo .. hi {
+        if list.len(out) >= max_len { break }
+        let c = b[i]
+        if c >= 32 && c <= 126 { list.push(mut out, c) }
+    }
+    match string.from_utf8(take out) { Ok(take res) => take res, Error(_) => string.new() }
+}
+
+fn find_room(rooms: List[Room], room_id: u32) -> u64 {
+    for i in 0 .. list.len(rooms) { if rooms[i].id == room_id { return i } }
+    NONE_IDX
+}
+
+fn find_code(rooms: List[Room], code: String) -> u64 {
+    for i in 1 .. list.len(rooms) { if rooms[i].code == code { return i } }
+    NONE_IDX
+}
+
+fn room_budget(rooms: List[Room], idx: u64) -> u64 {
+    let mut other: u64 = 0
+    for i in 1 .. list.len(rooms) {
+        if i != idx { other += rooms[i].w.floor }
+    }
+    let rem: u64 = if other >= MAX_PRIVATE_BOTS { 0 } else { MAX_PRIVATE_BOTS - other }
+    if rem > arena.MAX_FLOOR { arena.MAX_FLOOR } else { rem }
+}
+
+fn room_info_frame(rooms: List[Room], idx: u64) -> Bytes {
+    let rm = view rooms[idx]
+    let cap = if rm.private { room_budget(rooms, idx) } else { rm.w.floor }
+    wire.arena_info(rm.w.floor, cap, rm.private, string.byte_len(rm.passcode) > 0, rm.private, rm.w.hazards_on, rm.code, rm.name)
+}
+
+fn push_room_info(mut rooms: List[Room], idx: u64) {
+    let frame = room_info_frame(rooms, idx)
+    for i in 0 .. list.len(rooms[idx].lobby.clients) {
+        list.push(mut rooms[idx].lobby.clients[i].owed, std.http.copy_bytes(frame))
+    }
+}
+
+fn sync_private_infos(mut rooms: List[Room]) {
+    for r in 1 .. list.len(rooms) {
+        if list.len(rooms[r].lobby.clients) > 0 { push_room_info(mut rooms, r) }
+    }
+}
+
+fn make_code(random: Random, rooms: List[Room]) -> String {
+    let alpha = string.as_bytes("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+    for _ in 0u64 .. 16 {
+        let mut entropy: Bytes = list.with_capacity(8)
+        host.random(random, mut entropy)
+        let mut out: Bytes = list.with_capacity(6)
+        for k in 0u64 .. 6 {
+            let byte: u64 = if k < list.len(entropy) { int.widen(entropy[k]) } else { k * 7u64 }
+            list.push(mut out, alpha[byte % 32])
+        }
+        let code = match string.from_utf8(take out) { Ok(take s) => take s, Error(_) => string.from("ARENA1") }
+        if find_code(rooms, code) == NONE_IDX { return code }
+    }
+    string.from("ARENA9")
+}
+
+fn room_json(rooms: List[Room], idx: u64) -> String {
+    let rm = view rooms[idx]
+    let cap = if rm.private { room_budget(rooms, idx) } else { rm.w.floor }
+    let mut s = string.from("{\"exists\":true,\"code\":")
+    std.json.push_quoted(mut s, rm.code)
+    string.push(mut s, ",\"name\":")
+    std.json.push_quoted(mut s, rm.name)
+    string.push(mut s, ",\"bots\":")
+    string.push_u64(mut s, rm.w.floor)
+    string.push(mut s, ",\"max_bots\":")
+    string.push_u64(mut s, cap)
+    string.push(mut s, ",\"players\":")
+    string.push_u64(mut s, list.len(rm.lobby.clients))
+    string.push(mut s, ",\"locked\":")
+    string.push(mut s, if string.byte_len(rm.passcode) > 0 { "true" } else { "false" })
+    string.push(mut s, ",\"hazards\":")
+    string.push(mut s, if rm.w.hazards_on { "true" } else { "false" })
+    string.push(mut s, "}")
+    s
+}
+
+fn make_room(root: Dir, live: mcp_api.Live, room_id: u32, take code: String, take name: String, take passcode: String, private: bool, floor: u64, hazards: bool, now_ns: u64) -> Result[Room, String] waits {
+    let mut w = live_world(root)?
+    w.next_serial = (room_id << 20) + 1
+    w.hazards_on = hazards
+    for i in 0u64 .. roster.PREMADES { list.push(mut w.roster, int.truncate(i)) }
+    for k in 0 .. list.len(live.blueprints) {
+        if let Ok(take d) = parts.parse(live.blueprints[k]) {
+            let _ = arena.set_design(mut w, roster.PREMADES + k, take d, arena.CUSTOM)
+        }
+    }
+    let _ = arena.set_floor(mut w, floor)
+    list.clear(mut w.events)
+    let mut ring: List[u32] = list.new()
+    list.fill(mut ring, RING, 0)
+    Ok(Room(id: room_id, code: take code, name: take name, passcode: take passcode, private, w: take w, lobby: Lobby(clients: list.new()), idle_ticks: 0, ring: take ring, metrics: wire.Metrics(hz10: 600, p50: 0, p99: 0, max: 0), second_ns: now_ns, seen: 0))
+}
+
+fn apply(mut rooms: List[Room], mut next_client: u32, mut live: mcp_api.Live, take msg: ClientMsg) {
     match take msg {
-        Join(take tx, take named) => {
-            let id = lobby.next
-            lobby.next = int.wrapping_add(lobby.next, 1)
-            if lobby.next == 0 { lobby.next = 1 }
-            let _ = channel.try_send(named, id)
-            let _ = channel.try_send(tx, Own(wire.welcome(w, id)))
-            let mut owed: List[Bytes] = list.new()
-            list.push(mut owed, wire.floor_msg(w.floor, arena.MAX_FLOOR))
-            list.push(mut lobby.clients, Client(id: id, tx: take tx, alive: true, selected: arena.NOBODY, token: string.new(), owed: take owed, owed_at: 0))
-        },
-        Leave(id) => {
-            arena.orphan(mut w, id)
-            for i in 0 .. list.len(lobby.clients) { if lobby.clients[i].id == id { lobby.clients[i].alive = false } }
-        },
-        Input(id, throttle, turn, buttons) => {
-            if let Some(slot) = arena.bot_of(w, id) {
-                arena.steer(mut w, slot, id, axis(throttle), axis(turn), buttons & 1 != 0, buttons & 2 != 0)
+        Join(take tx, take named, take req_code, take req_pass) => {
+            let code = norm_code(req_code)
+            let idx = if string.byte_len(code) == 0 { 0u64 } else { find_code(rooms, code) }
+            if idx == NONE_IDX {
+                let _ = channel.try_send(tx, Own(wire.arena_err(wire.ERR_NOT_FOUND, "Arena not found or expired.")))
+                let _ = channel.try_send(named, Denied)
+                return
             }
-        },
-        Spawn(id, design) => {
-            let d: u64 = int.widen(design)
-            if d < list.len(w.designs) {
-                if let Some(old) = arena.bot_of(w, id) {
-                    mcp_api.fallen(w, mut live, old, arena.WITHDRAWN)
-                    arena.scrap(mut w, old, arena.WITHDRAWN)
+            if rooms[idx].private && string.byte_len(rooms[idx].passcode) > 0 {
+                if string.byte_len(req_pass) == 0 {
+                    let _ = channel.try_send(tx, Own(wire.arena_err(wire.ERR_NEED_PASS, "Passcode required to join this arena.")))
+                    let _ = channel.try_send(named, Denied)
+                    return
                 }
-                if let Some(slot) = arena.spawn(mut w, d, id) { arena.set_auto(mut w, slot, id, false) }
+                if req_pass != rooms[idx].passcode {
+                    let _ = channel.try_send(tx, Own(wire.arena_err(wire.ERR_BAD_PASS, "Wrong passcode.")))
+                    let _ = channel.try_send(named, Denied)
+                    return
+                }
+            }
+            let id = next_client
+            next_client = int.wrapping_add(next_client, 1)
+            if next_client == 0 { next_client = 1 }
+            let room_id = rooms[idx].id
+            let _ = channel.try_send(named, Joined(id, room_id))
+            let _ = channel.try_send(tx, Own(wire.welcome(rooms[idx].w, id)))
+            let mut owed: List[Bytes] = list.new()
+            list.push(mut owed, room_info_frame(rooms, idx))
+            list.push(mut rooms[idx].lobby.clients, Client(id: id, tx: take tx, alive: true, selected: arena.NOBODY, token: string.new(), owed: take owed, owed_at: 0))
+            rooms[idx].idle_ticks = 0
+        },
+        Leave(room_id, id) => {
+            let idx = find_room(rooms, room_id)
+            if idx == NONE_IDX { return }
+            arena.orphan(mut rooms[idx].w, id)
+            for i in 0 .. list.len(rooms[idx].lobby.clients) {
+                if rooms[idx].lobby.clients[i].id == id { rooms[idx].lobby.clients[i].alive = false }
             }
         },
-        Auto(id, on) => {
-            if let Some(slot) = arena.bot_of(w, id) { arena.set_auto(mut w, slot, id, on) }
-        },
-        Select(id, slot) => {
-            for i in 0 .. list.len(lobby.clients) { if lobby.clients[i].id == id { lobby.clients[i].selected = slot } }
-        },
-        Despawn(id) => {
-            if let Some(slot) = arena.bot_of(w, id) {
-                mcp_api.fallen(w, mut live, slot, arena.WITHDRAWN)
-                arena.scrap(mut w, slot, arena.WITHDRAWN)
+        Input(room_id, id, throttle, turn, buttons) => {
+            let idx = find_room(rooms, room_id)
+            if idx == NONE_IDX { return }
+            if let Some(slot) = arena.bot_of(rooms[idx].w, id) {
+                arena.steer(mut rooms[idx].w, slot, id, axis(throttle), axis(turn), buttons & 1 != 0, buttons & 2 != 0)
             }
         },
-        Token(id, take token) => {
-            for i in 0 .. list.len(lobby.clients) { if lobby.clients[i].id == id { lobby.clients[i].token = string.from(token) } }
-        },
-        SetFloor(_id, want) => {
-            let now = arena.set_floor(mut w, int.widen(want))
-            let frame = wire.floor_msg(now, arena.MAX_FLOOR)
-            for i in 0 .. list.len(lobby.clients) {
-                list.push(mut lobby.clients[i].owed, std.http.copy_bytes(frame))
+        Spawn(room_id, id, design) => {
+            let idx = find_room(rooms, room_id)
+            if idx == NONE_IDX { return }
+            let d: u64 = int.widen(design)
+            if d < list.len(rooms[idx].w.designs) {
+                if let Some(old) = arena.bot_of(rooms[idx].w, id) {
+                    mcp_api.fallen(rooms[idx].w, mut live, old, arena.WITHDRAWN)
+                    arena.scrap(mut rooms[idx].w, old, arena.WITHDRAWN)
+                }
+                if let Some(slot) = arena.spawn(mut rooms[idx].w, d, id) { arena.set_auto(mut rooms[idx].w, slot, id, false) }
             }
+        },
+        Auto(room_id, id, on) => {
+            let idx = find_room(rooms, room_id)
+            if idx == NONE_IDX { return }
+            if let Some(slot) = arena.bot_of(rooms[idx].w, id) { arena.set_auto(mut rooms[idx].w, slot, id, on) }
+        },
+        Select(room_id, id, slot) => {
+            let idx = find_room(rooms, room_id)
+            if idx == NONE_IDX { return }
+            for i in 0 .. list.len(rooms[idx].lobby.clients) {
+                if rooms[idx].lobby.clients[i].id == id { rooms[idx].lobby.clients[i].selected = slot }
+            }
+        },
+        Despawn(room_id, id) => {
+            let idx = find_room(rooms, room_id)
+            if idx == NONE_IDX { return }
+            if let Some(slot) = arena.bot_of(rooms[idx].w, id) {
+                mcp_api.fallen(rooms[idx].w, mut live, slot, arena.WITHDRAWN)
+                arena.scrap(mut rooms[idx].w, slot, arena.WITHDRAWN)
+            }
+        },
+        Token(room_id, id, take token) => {
+            let idx = find_room(rooms, room_id)
+            if idx == NONE_IDX { return }
+            for i in 0 .. list.len(rooms[idx].lobby.clients) {
+                if rooms[idx].lobby.clients[i].id == id { rooms[idx].lobby.clients[i].token = string.from(token) }
+            }
+        },
+        SetFloor(room_id, _id, want) => {
+            let idx = find_room(rooms, room_id)
+            if idx == NONE_IDX || !rooms[idx].private { return }
+            let cap = room_budget(rooms, idx)
+            let want_u64: u64 = int.widen(want)
+            let target = if want_u64 > cap { cap } else { want_u64 }
+            let _ = arena.set_floor(mut rooms[idx].w, target)
+            sync_private_infos(mut rooms)
         },
     }
 }
@@ -132,37 +326,53 @@ fn settle(mut clients: List[Client]) {
     }
 }
 
-/// A design just went live: DESIGN to everyone, READY to its owner's browsers.
-fn announce(w: arena.World, mut clients: List[Client], landed: mcp_api.Landed) {
-    let frame = wire.design(w, landed.id)
-    for i in 0 .. list.len(clients) {
-        list.push(mut clients[i].owed, std.http.copy_bytes(frame))
-        if clients[i].token == landed.token { list.push(mut clients[i].owed, wire.ready(landed.id, landed.name)) }
+/// A design just went live: DESIGN to everyone in every room, READY to its owner's browsers.
+fn announce_all(mut rooms: List[Room], landed: mcp_api.Landed) {
+    let frame = wire.design(rooms[0].w, landed.id)
+    for r in 0 .. list.len(rooms) {
+        for i in 0 .. list.len(rooms[r].lobby.clients) {
+            list.push(mut rooms[r].lobby.clients[i].owed, std.http.copy_bytes(frame))
+            if rooms[r].lobby.clients[i].token == landed.token {
+                list.push(mut rooms[r].lobby.clients[i].owed, wire.ready(landed.id, landed.name))
+            }
+        }
     }
 }
 
 /// Sends the shared snapshot and each client's own view, dropping clients
 /// that have gone. A client whose queue is full simply misses this one.
-fn broadcast(w: arena.World, mut clients: List[Client], m: wire.Metrics) {
-    let blob = arc.new(Blob(b: wire.snapshot(w, m)))
+fn broadcast_room(mut rm: Room) {
+    let blob = arc.new(Blob(b: wire.snapshot(rm.w, rm.metrics)))
     let mut i: u64 = 0
-    while i < list.len(clients) {
-        let mut gone = !clients[i].alive
-        if !gone && list.len(clients[i].owed) == 0 {
-            match channel.try_send(clients[i].tx, Shared(arc.share(blob))) {
+    while i < list.len(rm.lobby.clients) {
+        let mut gone = !rm.lobby.clients[i].alive
+        if !gone && list.len(rm.lobby.clients[i].owed) == 0 {
+            match channel.try_send(rm.lobby.clients[i].tx, Shared(arc.share(blob))) {
                 Ok(()) => {
-                    let id = clients[i].id
-                    let chosen = clients[i].selected
+                    let id = rm.lobby.clients[i].id
+                    let chosen = rm.lobby.clients[i].selected
                     let selected: u16 = if chosen != arena.NOBODY { chosen } else {
-                        match arena.bot_of(w, id) { Some(slot) => int.truncate(slot), None => w.hottest }
+                        match arena.bot_of(rm.w, id) { Some(slot) => int.truncate(slot), None => rm.w.hottest }
                     }
-                    let _ = channel.try_send(clients[i].tx, Own(wire.own(w, id, selected)))
+                    let _ = channel.try_send(rm.lobby.clients[i].tx, Own(wire.own(rm.w, id, selected)))
                 },
                 Error(Full(_)) => {},
                 Error(Closed(_)) => { gone = true },
             }
         }
         if gone {
+            let last = list.len(rm.lobby.clients) - 1
+            list.swap(mut rm.lobby.clients, i, last)
+            let _ = list.pop(mut rm.lobby.clients)
+        } else { i += 1 }
+    }
+}
+
+/// Drops dead clients even while a room is idle so `len(clients)` stays accurate.
+fn prune_clients(mut clients: List[Client]) {
+    let mut i: u64 = 0
+    while i < list.len(clients) {
+        if !clients[i].alive {
             let last = list.len(clients) - 1
             list.swap(mut clients, i, last)
             let _ = list.pop(mut clients)
@@ -170,7 +380,7 @@ fn broadcast(w: arena.World, mut clients: List[Client], m: wire.Metrics) {
     }
 }
 
-/// The live arena holds the five premades; deployed designs follow them.
+/// The live arena holds the six premades; deployed designs follow them.
 fn live_world(root: Dir) -> Result[arena.World, String] waits {
     let roster.Roster(designs: take all, brain_of: take codes) = roster.load(root)?
     let mut designs = take all
@@ -180,23 +390,191 @@ fn live_world(root: Dir) -> Result[arena.World, String] waits {
     Ok(arena.new(take designs, take brain_of, 2026))
 }
 
+fn pump_packs(mut rooms: List[Room], mut live: mcp_api.Live) {
+    for p in 0 .. pack.MAX_PACKS {
+        let mut answered = false
+        if let Some(link) = live.links[p] {
+            loop {
+                match channel.try_receive(link.rx) {
+                    Ok(take reply) => {
+                        for r in 0 .. list.len(rooms) { let _ = pack.apply(mut rooms[r].w, reply) }
+                        answered = true
+                    },
+                    Error(_) => break,
+                }
+            }
+        }
+        if answered { live.sent[p] = 0 }
+    }
+}
+
+fn offer_packs(mut rooms: List[Room], mut live: mcp_api.Live) {
+    let mut any_asks = false
+    for r in 0 .. list.len(rooms) {
+        if list.len(rooms[r].w.asks) > 0 { any_asks = true }
+    }
+    let tick = rooms[0].w.tick
+    if any_asks {
+        for p in 0 .. pack.MAX_PACKS {
+            if live.sent[p] != 0 && tick < live.sent[p] + PACK_PATIENCE { continue }
+            let mut sent = false
+            if let Some(link) = live.links[p] {
+                let mut frame = pack.start_frame()
+                let mut count: u8 = 0
+                for r in 0 .. list.len(rooms) {
+                    pack.append_asks(rooms[r].w, roster.PREMADES, p, mut frame, mut count)
+                }
+                if let Some(take ready_frame) = pack.finish_frame(take frame, count) {
+                    if let Ok(()) = channel.try_send(link.tx, take ready_frame) { sent = true }
+                }
+            }
+            if sent { live.sent[p] = tick }
+        }
+        for r in 0 .. list.len(rooms) { list.clear(mut rooms[r].w.asks) }
+    }
+    for r in 0 .. list.len(rooms) {
+        let n = list.len(rooms[r].w.events)
+        if rooms[r].seen > n { rooms[r].seen = 0 }
+        for k in rooms[r].seen .. n {
+            let e = rooms[r].w.events[k]
+            if e.kind == arena.EV_KILL && e.v != arena.WITHDRAWN {
+                mcp_api.fallen(rooms[r].w, mut live, int.widen(e.a), e.v)
+            }
+        }
+        rooms[r].seen = n
+    }
+}
+
+fn reap_idle(mut rooms: List[Room]) -> bool {
+    let mut changed = false
+    let mut r: u64 = 1
+    while r < list.len(rooms) {
+        if list.len(rooms[r].lobby.clients) == 0 && rooms[r].idle_ticks >= ROOM_IDLE_TICKS {
+            let last = list.len(rooms) - 1
+            list.swap(mut rooms, r, last)
+            let _ = list.pop(mut rooms)
+            changed = true
+        } else { r += 1 }
+    }
+    changed
+}
+
+fn handle_world_msg(root: Dir, random: Random, now_ns: u64, mut rooms: List[Room], mut next_room: u32, mut live: mcp_api.Live, take m: mcp_api.ToWorld) waits {
+    match take m {
+        Fit(take fit) => {
+            let mcp_api.Install(id, blueprint: take blueprint, token: take token, pack: p, link: take link, reply: take reply) = take fit
+            let Some(take parsed) = mcp_api.parse_fit(live, id, blueprint, p) else {
+                let _ = channel.try_send(reply, false)
+                return
+            }
+            let dname = string.from(parsed.name)
+            for r in 0 .. list.len(rooms) {
+                for s in 0 .. arena.MAX_BOTS {
+                    let of: u64 = int.widen(rooms[r].w.bots[s].design)
+                    if rooms[r].w.bots[s].live && of == id { mcp_api.fallen(rooms[r].w, mut live, s, arena.WITHDRAWN) }
+                }
+                let ok_set = match parts.parse(blueprint) {
+                    Ok(take dup) => arena.set_design(mut rooms[r].w, id, take dup, arena.CUSTOM),
+                    Error(_) => false,
+                }
+                if r == 0 && !ok_set {
+                    let _ = channel.try_send(reply, false)
+                    return
+                }
+            }
+            mcp_api.record_fit(mut live, id, blueprint, token, dname, p, take link, rooms[0].w.tick)
+            let _ = channel.try_send(reply, true)
+            announce_all(mut rooms, mcp_api.Landed(id, token: take token, name: take dname))
+        },
+        Census(take reply) => {
+            let mut counts: List[u64] = list.new()
+            list.fill(mut counts, list.len(live.tallies), 0)
+            for r in 0 .. list.len(rooms) {
+                for s in 0 .. arena.MAX_BOTS {
+                    let d: u64 = int.widen(rooms[r].w.bots[s].design)
+                    if rooms[r].w.bots[s].live && d >= roster.PREMADES && d - roster.PREMADES < list.len(counts) {
+                        counts[d - roster.PREMADES] += 1
+                    }
+                }
+            }
+            let _ = channel.try_send(reply, take counts)
+        },
+        Report(take token, take reply) => {
+            let mut best_r: u64 = 0
+            if let Some(id) = mcp_api.design_of_token(live, token) {
+                let mut found_live = false
+                for r in 0 .. list.len(rooms) {
+                    for s in 0 .. arena.MAX_BOTS {
+                        let of: u64 = int.widen(rooms[r].w.bots[s].design)
+                        if rooms[r].w.bots[s].live && of == id {
+                            best_r = r
+                            found_live = true
+                            break
+                        }
+                    }
+                    if found_live { break }
+                }
+            }
+            let _ = channel.try_send(reply, mcp_api.report(rooms[best_r].w, live, token))
+        },
+        CreateRoom(take req) => {
+            let mcp_api.RoomCreate(name: take raw_name, bots, passcode: take raw_pass, hazards, reply: take reply) = take req
+            let _ = reap_idle(mut rooms)
+            if list.len(rooms) - 1 >= MAX_PRIVATE_ROOMS {
+                let _ = channel.try_send(reply, Error((429u16, string.from("All 8 private arenas are currently in use. Try again shortly."))))
+                return
+            }
+            let cap = room_budget(rooms, NONE_IDX)
+            let target_bots = if bots > cap { cap } else { bots }
+            let code = make_code(random, rooms)
+            let cleaned_name = clean_text(raw_name, 32)
+            let room_name = if string.byte_len(cleaned_name) > 0 { take cleaned_name } else {
+                let mut fallback = string.from("Arena ")
+                string.push(mut fallback, code)
+                take fallback
+            }
+            let passcode = clean_text(raw_pass, 32)
+            let room_id = next_room
+            next_room = int.wrapping_add(next_room, 1)
+            if next_room < 2 || next_room > 4000 { next_room = 2 }
+            match make_room(root, live, room_id, string.from(code), take room_name, take passcode, true, target_bots, hazards, now_ns) {
+                Ok(take rm) => {
+                    let idx = list.len(rooms)
+                    list.push(mut rooms, take rm)
+                    let json = room_json(rooms, idx)
+                    sync_private_infos(mut rooms)
+                    let _ = channel.try_send(reply, Ok(take json))
+                },
+                Error(take e) => {
+                    let _ = channel.try_send(reply, Error((500u16, take e)))
+                },
+            }
+        },
+        LookupRoom(take req) => {
+            let mcp_api.RoomLookup(code: take raw_code, reply: take reply) = take req
+            let code = norm_code(raw_code)
+            let idx = find_code(rooms, code)
+            if idx == NONE_IDX {
+                let _ = channel.try_send(reply, None)
+            } else {
+                let _ = channel.try_send(reply, Some(room_json(rooms, idx)))
+            }
+        },
+    }
+}
+
 fn world_loop(take wa: WorldArgs) -> () waits {
-    let WorldArgs(rx: take rx, mcp: take asks, clock, root, floor, out) = take wa
-    let mut w = match live_world(root) {
-        Ok(take w) => take w,
+    let WorldArgs(rx: take rx, mcp: take asks, clock, random, root, floor, out) = take wa
+    let mut live = mcp_api.new()
+    let mut next_ns = host.mono_ns(clock)
+    let pub_room = match make_room(root, live, 1, string.new(), string.from("Public Arena"), string.new(), false, floor, true, next_ns) {
+        Ok(take rm) => take rm,
         Error(take e) => { say(out, e); return },
     }
-    w.floor = floor
-    for i in 0u64 .. roster.PREMADES { list.push(mut w.roster, int.truncate(i)) }
-    for i in 0 .. floor { let _ = arena.spawn(mut w, i % roster.PREMADES, 0) }
-    list.clear(mut w.events)
-    let mut live = mcp_api.new()
-    let mut lobby = Lobby(clients: list.new(), next: 1)
-    let mut ring: List[u32] = list.new()
-    list.fill(mut ring, RING, 0)
-    let mut metrics = wire.Metrics(hz10: 600, p50: 0, p99: 0, max: 0)
-    let mut next_ns = host.mono_ns(clock)
-    let mut second_ns = next_ns
+    let mut rooms: List[Room] = list.new()
+    list.push(mut rooms, take pub_room)
+    let mut next_client: u32 = 1
+    let mut next_room: u32 = 2
     loop {
         let now = host.mono_ns(clock)
         if now < next_ns { host.sleep_until(clock, next_ns) }
@@ -205,38 +583,50 @@ fn world_loop(take wa: WorldArgs) -> () waits {
         next_ns = next_ns + TICK_NS
         loop {
             match channel.try_receive(rx) {
-                Ok(take msg) => apply(mut w, mut live, mut lobby, take msg),
+                Ok(take msg) => apply(mut rooms, mut next_client, mut live, take msg),
                 Error(_) => break,
             }
         }
         loop {
             match channel.try_receive(asks) {
-                Ok(take m) => {
-                    if let Some(take landed) = mcp_api.handle(mut w, mut live, take m) { announce(w, mut lobby.clients, landed) }
-                },
+                Ok(take m) => handle_world_msg(root, random, now, mut rooms, mut next_room, mut live, take m),
                 Error(_) => break,
             }
         }
         // Whatever the Brain-Packs have answered goes in; the step never waits.
-        mcp_api.pump(mut w, mut live)
-        let t0 = host.mono_ns(clock)
-        arena.step(mut w)
-        let t1 = host.mono_ns(clock)
-        mcp_api.offer(mut w, mut live)
-        ring[w.tick % RING] = us32(t1 - t0)
-        if w.tick % 60 == 0 {
-            let span = t1 - second_ns
-            second_ns = t1
-            let hz10: u64 = if span == 0 { 600 } else { 600000000000 / span }
-            let n = if w.tick < RING { w.tick } else { RING }
-            metrics = measure(ring, n, if hz10 > 65535 { 65535 } else { int.truncate(hz10) })
+        pump_packs(mut rooms, mut live)
+        for r in 0 .. list.len(rooms) {
+            prune_clients(mut rooms[r].lobby.clients)
+            let active = !rooms[r].private || list.len(rooms[r].lobby.clients) > 0
+            if active {
+                rooms[r].idle_ticks = 0
+                let t0 = host.mono_ns(clock)
+                arena.step(mut rooms[r].w)
+                let t1 = host.mono_ns(clock)
+                let wt = rooms[r].w.tick
+                rooms[r].ring[wt % RING] = us32(t1 - t0)
+                if wt % 60 == 0 {
+                    let span = t1 - rooms[r].second_ns
+                    rooms[r].second_ns = t1
+                    let hz10: u64 = if span == 0 { 600 } else { 600000000000 / span }
+                    let n = if wt < RING { wt } else { RING }
+                    rooms[r].metrics = measure(rooms[r].ring, n, if hz10 > 65535 { 65535 } else { int.truncate(hz10) })
+                }
+            } else {
+                rooms[r].idle_ticks += 1
+            }
         }
-        settle(mut lobby.clients)
-        if w.tick % 3 == 0 {
-            if list.len(lobby.clients) > 0 { broadcast(w, mut lobby.clients, metrics) }
-            list.clear(mut w.events)
-            mcp_api.cleared(mut live)
+        offer_packs(mut rooms, mut live)
+        for r in 0 .. list.len(rooms) {
+            settle(mut rooms[r].lobby.clients)
+            let active = !rooms[r].private || list.len(rooms[r].lobby.clients) > 0
+            if active && rooms[r].w.tick % 3 == 0 {
+                if list.len(rooms[r].lobby.clients) > 0 { broadcast_room(mut rooms[r]) }
+                list.clear(mut rooms[r].w.events)
+                rooms[r].seen = 0
+            }
         }
+        if rooms[0].w.tick % 60 == 0 && reap_idle(mut rooms) { sync_private_infos(mut rooms) }
     }
 }
 
@@ -324,6 +714,89 @@ fn file_reply(dir: Dir, name: String, ct: String, cache: String) -> Result[std.h
     Ok(Reply(take reply))
 }
 
+fn json_reply(status: u16, take text: String) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = std.http.response(status, string.into_bytes(take text), false)?
+    std.http.content_type(mut reply, ApplicationJson)?
+    std.http.header(mut reply, raw("cache-control"), raw("no-store"))?
+    Ok(Reply(take reply))
+}
+
+fn json_err(status: u16, msg: String) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut s = string.from("{\"error\":")
+    std.json.push_quoted(mut s, msg)
+    string.push(mut s, "}")
+    json_reply(status, take s)
+}
+
+fn read_req_body(req: std.http.Request, mut responder: std.http.Responder) -> Result[Bytes, std.http.BodyError] waits {
+    if let Some(inline_data) = std.http.inline_body(req) {
+        return Ok(std.http.copy_bytes(inline_data))
+    }
+    let mut body: Bytes = list.new()
+    loop {
+        list.reserve(mut body, 2048)
+        if std.http.read(mut responder, mut body)? == 0 { return Ok(take body) }
+    }
+}
+
+fn arena_create_route(req: std.http.Request, scratch: Region, mut responder: std.http.Responder, site: Site) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let ctx = mcp.server.app(site)
+    let body_bytes = match read_req_body(req, mut responder) {
+        Ok(take b) => take b,
+        Error(_) => return json_err(400, "could not read request body"),
+    }
+    let body_str = match string.from_utf8(take body_bytes) {
+        Ok(take s) => take s,
+        Error(_) => return json_err(400, "request body must be UTF-8 JSON"),
+    }
+    let mut rname = string.new()
+    let mut rpass = string.new()
+    let mut rbots: u64 = 0
+    let mut rhazards = true
+    if string.byte_len(body_str) > 0 {
+        let Ok(take fields) = mcp.rpc.object(body_str) else { return json_err(400, "request body must be a JSON object") }
+        if let Some(take v) = mcp.rpc.field_text(fields, "name") { rname = take v }
+        if let Some(take v) = mcp.rpc.field_text(fields, "passcode") { rpass = take v }
+        if let Some(braw) = map.get(fields, "bots") {
+            match std.int.parse_uint(braw, 10) {
+                Ok(n) => { rbots = if n > arena.MAX_FLOOR { arena.MAX_FLOOR } else { n } },
+                Error(_) => return json_err(400, "`bots` must be an integer 0..200"),
+            }
+        }
+        if let Some(hraw) = map.get(fields, "hazards") {
+            if hraw == "false" { rhazards = false }
+        }
+    }
+    let (tx, rx): (Sender[Result[String, (u16, String)]], Receiver[Result[String, (u16, String)]]) = channel.new(1)
+    let sent: Result[(), SendError[mcp_api.ToWorld]] = channel.try_send(ctx.world, CreateRoom(mcp_api.RoomCreate(name: take rname, bots: rbots, passcode: take rpass, hazards: rhazards, reply: take tx)))
+    if let Error(_) = sent { return json_err(503, "arena server busy") }
+    match channel.receive_until(rx, At(ctx.clock, host.mono_ns(ctx.clock) + 5000000000)) {
+        Ok(Ok(take json)) => json_reply(200, take json),
+        Ok(Error((status, take msg))) => json_err(status, msg),
+        Error(_) => json_err(504, "timed out creating arena"),
+    }
+}
+
+fn arena_get_route(req: std.http.Request, scratch: Region, mut responder: std.http.Responder, site: Site) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let ctx = mcp.server.app(site)
+    let path = std.http.path(req)
+    let prefix = string.as_bytes("/api/arenas/")
+    let n = list.len(path)
+    let m = list.len(prefix)
+    if n <= m { return json_reply(404, string.from("{\"exists\":false}")) }
+    let mut cb: Bytes = list.with_capacity(n - m)
+    for i in m .. n { list.push(mut cb, path[i]) }
+    let Ok(take code_s) = string.from_utf8(take cb) else { return json_reply(404, string.from("{\"exists\":false}")) }
+    let (tx, rx): (Sender[Option[String]], Receiver[Option[String]]) = channel.new(1)
+    let sent: Result[(), SendError[mcp_api.ToWorld]] = channel.try_send(ctx.world, LookupRoom(mcp_api.RoomLookup(code: take code_s, reply: take tx)))
+    if let Error(_) = sent { return json_err(503, "arena server busy") }
+    match channel.receive_until(rx, At(ctx.clock, host.mono_ns(ctx.clock) + 5000000000)) {
+        Ok(Some(take json)) => json_reply(200, take json),
+        Ok(None) => json_reply(404, string.from("{\"exists\":false}")),
+        Error(_) => json_err(504, "timed out looking up arena"),
+    }
+}
+
 fn site_route(req: std.http.Request, scratch: Region, mut responder: std.http.Responder, site: Site) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let ctx = mcp.server.app(site)
     let path = std.http.path(req)
@@ -386,24 +859,25 @@ type ReadArgs: send { reader: ReadHalf, world: Sender[ClientMsg], out: Sender[Ou
 
 fn s8(b: u8) -> i8 { int.truncate(b) }
 
-fn decode(id: u32, b: Bytes) -> Option[ClientMsg] {
+fn decode(room_id: u32, id: u32, b: Bytes) -> Option[ClientMsg] {
     let n = list.len(b)
     if n == 0 { return None }
     let k = b[0]
-    if k == wire.INPUT && n >= 4 { return Some(Input(id, s8(b[1]), s8(b[2]), b[3])) }
-    if k == wire.SPAWN && n >= 2 { return Some(Spawn(id, b[1])) }
-    if k == wire.AUTO && n >= 2 { return Some(Auto(id, b[1] != 0)) }
-    if k == wire.SELECT && n >= 3 { return Some(Select(id, list.word_le(b, 1))) }
-    if k == wire.DESPAWN { return Some(Despawn(id)) }
+    if k == wire.INPUT && n >= 4 { return Some(Input(room_id, id, s8(b[1]), s8(b[2]), b[3])) }
+    if k == wire.SPAWN && n >= 2 { return Some(Spawn(room_id, id, b[1])) }
+    if k == wire.AUTO && n >= 2 { return Some(Auto(room_id, id, b[1] != 0)) }
+    if k == wire.SELECT && n >= 3 { return Some(Select(room_id, id, list.word_le(b, 1))) }
+    if k == wire.DESPAWN { return Some(Despawn(room_id, id)) }
     if k == wire.TOKEN {
-        if let Some(take token) = wire.token_of(b) { return Some(Token(id, take token)) }
+        if let Some(take token) = wire.token_of(b) { return Some(Token(room_id, id, take token)) }
     }
-    if k == wire.FLOOR && n >= 2 { return Some(SetFloor(id, b[1])) }
+    if k == wire.FLOOR && n >= 2 { return Some(SetFloor(room_id, id, b[1])) }
     None
 }
 
 /// Reads one client. The first binary message must be the application Hello
-/// [1, 'B', 'R', version]; only then does the client join the arena.
+/// `[1, 'B', 'R', version]` (public) or with room code + passcode; only then
+/// does the client join the arena.
 fn read_loop(take a: ReadArgs) -> () waits {
     let ReadArgs(reader: take r0, world: take world, out: take out0, pong: take pong, clock) = take a
     let mut reader = take r0
@@ -412,6 +886,7 @@ fn read_loop(take a: ReadArgs) -> () waits {
     let mut decoder = std.websocket.decoder(Server, 4096)
     let mut buf: Bytes = list.with_capacity(4096)
     let mut id: u32 = 0
+    let mut room_id: u32 = 0
     let hello_by = host.mono_ns(clock) + 10000000000
     let mut ended = false
     while !ended {
@@ -427,16 +902,17 @@ fn read_loop(take a: ReadArgs) -> () waits {
                 Need => break,
                 Message(take b) => {
                     if id != 0 {
-                        if let Some(take m) = decode(id, b) { let _ = channel.try_send(world, take m) }
+                        if let Some(take m) = decode(room_id, id, b) { let _ = channel.try_send(world, take m) }
                     } else {
-                        if !(list.len(b) >= 4 && b[0] == wire.HELLO && b[1] == 66 && b[2] == 82 && b[3] == wire.VERSION) { ended = true; break }
+                        let Some(take hello) = wire.parse_hello(b) else { ended = true; break }
+                        let wire.Hello(code: take hcode, passcode: take hpass) = take hello
                         let Some(take tx) = list.pop(mut outs) else { ended = true; break }
-                        let (ntx, nrx): (Sender[u32], Receiver[u32]) = channel.new(1)
-                        let joined: Result[(), SendError[ClientMsg]] = channel.try_send(world, Join(take tx, take ntx))
+                        let (ntx, nrx): (Sender[JoinAck], Receiver[JoinAck]) = channel.new(1)
+                        let joined: Result[(), SendError[ClientMsg]] = channel.try_send(world, Join(take tx, take ntx, take hcode, take hpass))
                         if let Error(_) = joined { ended = true; break }
                         match channel.receive_until(nrx, At(clock, host.mono_ns(clock) + 5000000000)) {
-                            Ok(given) => { id = given },
-                            Error(_) => { ended = true; break },
+                            Ok(Joined(given_id, given_room)) => { id = given_id; room_id = given_room },
+                            _ => { ended = true; break },
                         }
                     }
                 },
@@ -447,7 +923,7 @@ fn read_loop(take a: ReadArgs) -> () waits {
             }
         }
     }
-    if id != 0 { let _ = channel.try_send(world, Leave(id)) }
+    if id != 0 { let _ = channel.try_send(world, Leave(room_id, id)) }
 }
 
 fn ws_drive(take work: std.stream.Work, take link: Link) waits {
@@ -656,7 +1132,7 @@ fn serve(net: Net, root: Dir, clock: Clock, tasks: Tasks, random: Random, e: Opt
     let (wtx, wrx): (Sender[ClientMsg], Receiver[ClientMsg]) = channel.new(1024)
     let (mtx, mrx): (Sender[mcp_api.ToWorld], Receiver[mcp_api.ToWorld]) = channel.new(64)
     let (jtx, jrx): (Sender[mcp_api.Job], Receiver[mcp_api.Job]) = channel.new(4)
-    let _world = task.spawn(tasks, bytes 268435456, WorldArgs(rx: take wrx, mcp: take mrx, clock, root: site, floor: o.bots, out), world_loop)
+    let _world = task.spawn(tasks, bytes 268435456, WorldArgs(rx: take wrx, mcp: take mrx, clock, random, root: site, floor: o.bots, out), world_loop)
     let custom = match work { Some(_) => match e { Some(_) => true, None => false }, None => false }
     let _forge = task.spawn(tasks, bytes 134217728, mcp_api.ForgeArgs(rx: take jrx, world: channel.sender(mtx), clock, tasks, root: site, work: if custom { work } else { None }, exec: if custom { e } else { None }), mcp_api.forge)
     let (take registry, _owner) = match mcp.sessions.start(tasks, clock, random, 256, 3600000) {
@@ -668,6 +1144,8 @@ fn serve(net: Net, root: Dir, clock: Clock, tasks: Tasks, random: Random, e: Opt
     for pattern in ["/", "/index.html", "/app.js", "/wire.js", "/style.css", "/abi.hirsel", "/vendor/{file}", "/src/{file}", "/blueprint/{file}", "/custom/{file}"] {
         if let Error(_) = std.router.add(mut routes, "GET", pattern, std.router.raw(site_route)) { return Error(Exit(status: 1)) }
     }
+    if let Error(_) = std.router.add(mut routes, "GET", "/api/arenas/{code}", std.router.raw(arena_get_route)) { return Error(Exit(status: 1)) }
+    if let Error(_) = std.router.add(mut routes, "POST", "/api/arenas", std.router.Route(handler: arena_create_route, body_max: Some(4096), upgrade_bytes: None, stream_bytes: None, steps: None)) { return Error(Exit(status: 1)) }
     if let Error(_) = std.router.add_tagged(mut routes, "GET", "/hirsel", 1, std.router.Route(handler: ws_route, body_max: None, upgrade_bytes: None, stream_bytes: Some(STREAM_BYTES), steps: None)) { return Error(Exit(status: 1)) }
     if let Error(_) = mcp.server.mount(mut routes, "/mcp", 262144, 4 * STREAM_BYTES) { return Error(Exit(status: 1)) }
     let Ok(take table) = std.router.build(take routes) else { return Error(Exit(status: 1)) }
