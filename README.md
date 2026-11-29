@@ -61,6 +61,43 @@ The v1 source checker accepts up to 32 KiB, rejects call cycles and function val
 
 The server links the roster at build time. The local `check` command validates a blueprint and optional brain source. Brownout's planned `mcp@1` integration is separate from the live match protocol.
 
+## Verify a local server
+
+Start a fresh server with custom bots enabled. From the repository root, build
+with the pinned Hirsel toolchain on `PATH`.
+
+```sh
+hirsel_bin=$(readlink -f "$(command -v hirsel)")
+toolchain=$(dirname "$hirsel_bin")
+profile="$PWD/work/browser-probe-exec.toml"
+sh tools/gen_exec_profile.sh "$hirsel_bin" "$profile" work/browser-probe
+"$hirsel_bin" build --release --limit 536870912 --entry brownout@1/main/main_exec \
+  --grant 'Net=Listen 127.0.0.1/32 8097-8097' --grant Clock --grant Tasks \
+  --grant Random --grant Stdout --grant "Exec=$profile hirsel" --dir . -o work/browser-probe-server
+```
+
+On Linux, the pinned Exec worker discovers its link kit at the filesystem root.
+Mount the kit there inside a local container and bind the server to loopback.
+
+```sh
+docker run --rm --init --network host --security-opt seccomp=unconfined \
+  --user "$(id -u):$(id -g)" --workdir "$PWD" \
+  -v "$PWD:$PWD:ro" -v "$PWD/work/browser-probe:$PWD/work/browser-probe" \
+  -v "$hirsel_bin:$hirsel_bin:ro" \
+  -v "$toolchain/hirsel-core-toolchain.json:/hirsel-core-toolchain.json:ro" \
+  -v "$toolchain/core-packages:/core-packages:ro" -v "$toolchain/runtime:/runtime:ro" \
+  -v "$toolchain/link:/link:ro" -v "$toolchain/bin/ld.lld:/bin/ld.lld:ro" \
+  ubuntu:24.04 ./work/browser-probe-server "--hirsel-exec=$profile hirsel" \
+  serve --listen 127.0.0.1:8097 --work-dir work/browser-probe
+```
+
+With Chrome and `chromedriver` or Firefox and `geckodriver` installed, run this
+from another terminal. The optional port defaults to 8097 on loopback.
+
+```sh
+python3 -I tools/verify_browser.py
+```
+
 ## Deploy to Fly.io
 
 The Dockerfile builds the server, then packages the native executable, bots and static web client. Fly serves the arena on internal port 8080.

@@ -7,4 +7,3 @@ brownout
 *.dwp
 *.dwo
 **/__pycache__
-node_modules

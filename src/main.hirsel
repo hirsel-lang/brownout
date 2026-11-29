@@ -1096,8 +1096,20 @@ fn nothing(site: Site) {}
 fn never(unit: ()) -> bool { false }
 fn retire(take unit: ()) {}
 
-fn mcp_server() -> mcp.server.Server[mcp_api.Ctx] {
-    mcp.server.Server(identity: mcp.rpc.Identity(name: string.from("brownout"), version: string.from("2")), origins: list.new(), tools: Fixed(list.new()), direct: mcp_api.tools(), resources: list.new(), event_max: 262144, producer_bytes: STREAM_BYTES, producer_steps: 100000000)
+fn mcp_server(at: Addr) -> mcp.server.Server[mcp_api.Ctx] {
+    let mut origins: List[String] = list.new()
+    // Local browsers send Origin on POST and DELETE. Admit only this loopback listener.
+    if let V4(ip) = at.ip {
+        if ip == 0x7f000001 {
+            let mut origin = string.from("http://127.0.0.1")
+            if at.port != 80 {
+                string.push(mut origin, ":")
+                string.push_u64(mut origin, int.widen(at.port))
+            }
+            list.push(mut origins, take origin)
+        }
+    }
+    mcp.server.Server(identity: mcp.rpc.Identity(name: string.from("brownout"), version: string.from("2")), origins: take origins, tools: Fixed(list.new()), direct: mcp_api.tools(), resources: list.new(), event_max: 262144, producer_bytes: STREAM_BYTES, producer_steps: 100000000)
 }
 
 /// Opens the work directory and empties what an earlier run left in it.
@@ -1139,7 +1151,7 @@ fn serve(net: Net, root: Dir, clock: Clock, tasks: Tasks, random: Random, e: Opt
         Ok(take p) => take p,
         Error(_) => { say(out, "brownout: cannot start the MCP session registry"); return Error(Exit(status: 1)) },
     }
-    let endpoint = mcp.server.endpoint(mcp_server(), take registry, mcp_api.Ctx(forge: take jtx, world: take mtx, clock, root: site, work))
+    let endpoint = mcp.server.endpoint(mcp_server(at), take registry, mcp_api.Ctx(forge: take jtx, world: take mtx, clock, root: site, work))
     let mut routes: std.router.Builder[Site] = std.router.builder()
     for pattern in ["/", "/index.html", "/app.js", "/wire.js", "/style.css", "/abi.hirsel", "/vendor/{file}", "/src/{file}", "/blueprint/{file}", "/custom/{file}"] {
         if let Error(_) = std.router.add(mut routes, "GET", pattern, std.router.raw(site_route)) { return Error(Exit(status: 1)) }

@@ -1,6 +1,6 @@
 // The binary protocol between the arena and its clients. Little-endian.
 // `web/wire.js` is the other half; the two are kept in step by hand and
-// checked end to end by `tools/verify.mjs`.
+// checked end to end by `tools/browser_probe.js`.
 //
 // Client to server, first byte is the kind:
 //   1 Hello   ['B', 'R', version]                      public arena, or + [code_len, code, pw_len, pw]

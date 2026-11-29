@@ -1,5 +1,5 @@
 // The client half of the Brownout binary protocol (see src/wire.hirsel).
-// No DOM: the browser client and tools/verify.mjs both import this file.
+// No DOM: the browser client and tools/browser_probe.js both import this file.
 
 export const HELLO = 1, INPUT = 2, SPAWN = 3, AUTO = 4, SELECT = 5, PING = 6, DESPAWN = 7, TOKEN = 8, FLOOR = 9;
 export const WELCOME = 0x10, SNAPSHOT = 0x11, OWN = 0x12, DESIGN = 0x13, READY = 0x14, ARENA_INFO = 0x15, ARENA_ERR = 0x16;
