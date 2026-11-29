@@ -34,20 +34,20 @@ fn connect(player: Player, address: Addr, keys: List[Bytes]) -> Result[runner.cl
         std.wsock.defaults(), address, b"localhost", Some(clone(player.token)), None, 5000u64)
 }
 
-type Empty: codec {}
+type Empty: codec + send {}
 
-type Bot: codec {
+type Bot: codec + send {
     blueprint_json: String,
     brain_hirsel: String
 }
 
-type Drill: codec {
+type Drill: codec + send {
     blueprint_json: String,
     brain_hirsel: String,
     drill_name: Option[String]
 }
 
-type Spar: codec {
+type Spar: codec + send {
     blueprint_json: String,
     brain_hirsel: String,
     opponent: Option[String]
@@ -78,32 +78,18 @@ fn run(player: Player, take op: game.workshop.Operation, bp: String, source: Str
     }
 }
 
-fn argument[T: codec](call: mcp.server.Call) -> Result[T, std.json.TypedError] {
-    std.json.decode_typed(result.unwrap(std.json.interop()), std.http.copy_bytes(string.as_bytes(
-        call.arguments)), 196608u64)
-}
-
-fn check(mut call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player]) ->
+fn check(bot: Bot, mut _call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player]) ->
     mcp.server.Step waits {
-    let Ok(bot) = (argument(call) : Result[Bot, std.json.TypedError]) else {
-        return ToolError("expected blueprint_json and brain_hirsel")
-    }
     run(mcp.server.context(who), Check, bot.blueprint_json, bot.brain_hirsel)
 }
 
-fn deploy(mut call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player]) ->
+fn deploy(bot: Bot, mut _call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player]) ->
     mcp.server.Step waits {
-    let Ok(bot) = (argument(call) : Result[Bot, std.json.TypedError]) else {
-        return ToolError("expected blueprint_json and brain_hirsel")
-    }
     run(mcp.server.context(who), Deploy, bot.blueprint_json, bot.brain_hirsel)
 }
 
-fn drill(mut call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player]) ->
+fn drill(bot: Drill, mut _call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player]) ->
     mcp.server.Step waits {
-    let Ok(bot) = (argument(call) : Result[Drill, std.json.TypedError]) else {
-        return ToolError("invalid drill arguments")
-    }
     let name = match bot.drill_name {
         Some(s) => string.from(s),
         None => string.from("all")
@@ -111,11 +97,8 @@ fn drill(mut call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player
     run(mcp.server.context(who), Drill(take name), bot.blueprint_json, bot.brain_hirsel)
 }
 
-fn spar(mut call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player]) ->
+fn spar(bot: Spar, mut _call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player]) ->
     mcp.server.Step waits {
-    let Ok(bot) = (argument(call) : Result[Spar, std.json.TypedError]) else {
-        return ToolError("invalid spar arguments")
-    }
     let name = match bot.opponent {
         Some(s) => string.from(s),
         None => string.from("wedge")
@@ -123,8 +106,8 @@ fn spar(mut call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player]
     run(mcp.server.context(who), Spar(take name), bot.blueprint_json, bot.brain_hirsel)
 }
 
-fn rules(mut _call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player]) ->
-    mcp.server.Step waits {
+fn rules(_input: Empty, mut _call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player])
+    -> mcp.server.Step waits {
     let root = mcp.server.context(who).app.assets
     let mut text = string.new()
     for path in["README.md", "botapi/abi.hirsel", "bots/wedge/blueprint.json",
@@ -141,8 +124,8 @@ fn rules(mut _call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Playe
     Text(take text)
 }
 
-fn report(mut _call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player]) ->
-    mcp.server.Step waits {
+fn report(_input: Empty, mut _call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player])
+    -> mcp.server.Step waits {
     let p = mcp.server.context(who)
     let Ok(take wc) = connect(p, game.workshop.address(), p.app.workshop_keys) else {
         return ToolError("workshop unavailable")
@@ -172,38 +155,38 @@ fn report(mut _call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Play
     Text(mcp.rpc.typed_json(Status(generation, fight: take fight)))
 }
 
-fn shape[T: codec](format: std.json.Format[T]) -> mcp.server.InputSchema {
-    result.unwrap(mcp.server.schema(format, list.new()))
+fn format[T: codec]() -> std.json.Format[T] {
+    result.unwrap(std.json.interop())
+}
+
+fn catalog() -> List[mcp.server.Tool[Player]] {
+    let mut tools: List[mcp.server.Tool[Player]] = list.new()
+    list.push(mut tools, result.unwrap(mcp.server.tool("rules",
+        "Read the rules, bot ABI and example designs.", (format() : std.json.Format[Empty]),
+        list.new(), Streamed(rules))))
+    list.push(mut tools, result.unwrap(mcp.server.tool("check",
+        "Compile the ECU and validate its blueprint.", (format() : std.json.Format[Bot]),
+        list.new(), Streamed(check))))
+    list.push(mut tools, result.unwrap(mcp.server.tool("drill",
+        "Run a design through selected arena drills.", (format() : std.json.Format[Drill]),
+        list.new(), Streamed(drill))))
+    list.push(mut tools, result.unwrap(mcp.server.tool("spar",
+        "Fight a premade robot for up to 1800 ticks.", (format() : std.json.Format[Spar]),
+        list.new(), Streamed(spar))))
+    list.push(mut tools, result.unwrap(mcp.server.tool("deploy",
+        "Publish a checked design for this player.", (format() : std.json.Format[Bot]),
+        list.new(), Streamed(deploy))))
+    list.push(mut tools, result.unwrap(mcp.server.tool("fight_report",
+        "Read your deployment and latest arena result.", (format() : std.json.Format[Empty]),
+        list.new(), Streamed(report))))
+    take tools
 }
 
 pub fn server() -> mcp.server.Server[Player] {
-    let empty = shape((result.unwrap(std.json.interop()) : std.json.Format[Empty]))
-    let bot = shape((result.unwrap(std.json.interop()) : std.json.Format[Bot]))
-    let drills = shape((result.unwrap(std.json.interop()) : std.json.Format[Drill]))
-    let spars = shape((result.unwrap(std.json.interop()) : std.json.Format[Spar]))
-    let mut tools: List[mcp.server.Tool[Player]] = list.new()
-    list.push(mut tools, mcp.server.Tool(name: "rules",
-        description: "Read the rules, bot ABI and example designs.", input_schema: clone(empty),
-        call: Streamed(rules)))
-    list.push(mut tools, mcp.server.Tool(name: "check",
-        description: "Compile the ECU and validate its blueprint.", input_schema: clone(bot),
-        call: Streamed(check)))
-    list.push(mut tools, mcp.server.Tool(name: "drill",
-        description: "Run a design through selected arena drills.", input_schema: drills,
-        call: Streamed(drill)))
-    list.push(mut tools, mcp.server.Tool(name: "spar",
-        description: "Fight a premade robot for up to 1800 ticks.", input_schema: spars,
-        call: Streamed(spar)))
-    list.push(mut tools, mcp.server.Tool(name: "deploy",
-        description: "Publish a checked design for this player.", input_schema: clone(bot),
-        call: Streamed(deploy)))
-    list.push(mut tools, mcp.server.Tool(name: "fight_report",
-        description: "Read your deployment and latest arena result.", input_schema: clone(empty),
-        call: Streamed(report)))
     let mut origins: List[String] = list.new()
     list.push(mut origins, "https://brownout.hirsel.ai")
     mcp.server.Server(identity: mcp.rpc.Identity(name: "Brownout", version: "1.0.0"),
-        origins: take origins, tools: Fixed(take tools), resources: list.new(),
+        origins: take origins, tools: Fixed(catalog), resources: list.new(),
         event_max: 131072u64, producer_bytes: 2097152u64, producer_steps: 100000000u64)
 }
 
