@@ -43,7 +43,7 @@ fn reports(clock: Clock, bots: Dir, a: store.Caller, b: store.Caller, live: Map[
     }
     let input_args: (game.main.Tables, store.Caller) = (clone(tables), clone(a))
     let input = store.run(mut db, None, input_args, fn(mut tx: store.Tx, env: (game.main.Tables,
-        store.Caller)) -> Result[(), game.main.Error] {
+        store.Caller)) -> Result[u32, game.main.Error] {
         game.main.input(mut tx, env.0, env.1, game.main.Input(arena_id: 1u64, action: Spawn(1u16)))
     })
     let Ok(Committed(_)) = input else {

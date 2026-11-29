@@ -50,10 +50,10 @@ fn seed_pad(mut db: store.Db, t: main.Tables, w: arena.World) waits {
 fn submit(mut db: store.Db, t: main.Tables, id: u64, action: main.Action) waits {
     let args: (main.Tables, u64, main.Action) = (clone(t), id, action)
     let done = store.run(mut db, None, args, fn(mut tx: store.Tx, env: (main.Tables, u64,
-        main.Action)) -> Result[(), main.Error] {
+        main.Action)) -> Result[u32, main.Error] {
         main.input(mut tx, env.0, pilot(), main.Input(arena_id: env.1, action: env.2))
     })
-    committed(mut db, take done)
+    let _ = committed(mut db, take done)
 }
 
 fn advance_store(mut db: store.Db, t: main.Tables, tick: u64) waits {

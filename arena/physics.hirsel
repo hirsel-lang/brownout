@@ -309,6 +309,12 @@ fn refit(mut b: Bot, design: List[parts.Part], lay: parts.Layout, first: bool) {
 
 fn hazard(kind: u8, x: f64, y: f64, r: f64) -> Hazard { Hazard(kind: kind, x: x, y: y, r: r) }
 
+/// The four hazard pits, one per quadrant.
+pub fn hazard_sites() -> Inline[Hazard, 4] {
+    let d: f64 = 21.5
+    [hazard(KICKER, d, d, 3.2), hazard(TURNTABLE, -d, d, 5.5), hazard(MAGNET, -d, -d, 1.1), hazard(TESLA, d, -d, 0.9)]
+}
+
 /// An empty arena over `designs`. `brain_of[i]` is the brain code of design i.
 pub fn new(take designs: List[parts.Design], take brain_of: List[u8], seed: u64) -> World {
     let mut full: List[parts.Layout] = list.new()
@@ -329,7 +335,6 @@ pub fn new(take designs: List[parts.Design], take brain_of: List[u8], seed: u64)
     list.fill(mut cell_start, GRID_N * GRID_N + 2, 0)
     let mut cell_items: List[u16] = list.new()
     list.fill(mut cell_items, MAX_BOTS, 0)
-    let d: f64 = 21.5
     World(
         tick: 0, rng: std.rand.new(seed, 0x62726f776e6f7574),
         designs: take designs, full: take full, brain_of: take brain_of,
@@ -338,7 +343,7 @@ pub fn new(take designs: List[parts.Design], take brain_of: List[u8], seed: u64)
         events: list.with_capacity(256), retired: list.new(), hits: list.with_capacity(1024), near: list.with_capacity(1024),
         cell_start: take cell_start, cell_items: take cell_items,
         moat_r: ARENA_R, moat_period: 18000, moat_creep: 3600,
-        hazards: [hazard(KICKER, d, d, 3.2), hazard(TURNTABLE, -d, d, 5.5), hazard(MAGNET, -d, -d, 1.1), hazard(TESLA, d, -d, 0.9)],
+        hazards: hazard_sites(),
         hazards_on: true,
         floor: 0, roster: list.new(),
         next_serial: 1, faults: 0, glitches: 0, kills: 0, brain_runs: 0, hottest: NOBODY

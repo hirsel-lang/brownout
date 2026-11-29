@@ -1,6 +1,8 @@
 pub type Pose: codec + send {
     slot: u16,
     serial: u32,
+    /// The pilot number `main.input` returned to the bot's driver, or 0.
+    pilot: u32,
     design: u16,
     mask: u32,
     x: i16,
@@ -40,6 +42,62 @@ pub type Frame: codec + send {
 
 pub type SnapshotRow: codec + send = Bot(Pose) | Debris(Fragment)
 
+pub type Site: codec + send {
+    kind: u8,
+    x: f64,
+    y: f64,
+    r: f64
+}
+
+pub type Plan: codec + send {
+    name: String,
+    dir: String,
+    chip: u8,
+    hue: u8,
+    cost: u64,
+    mass: f64,
+    steps: u64,
+    parts: List[parts.Part]
+}
+
+// What a viewer needs before the first snapshot: the arena's fixed geometry,
+// its hazard pits when they are on, and every design a pose can name.
+pub type Layout: codec + send {
+    arena_r: f64,
+    pad_r: f64,
+    pad_h: f64,
+    ramp_end: f64,
+    ramp_half: f64,
+    moat_shrink: f64,
+    hazards: List[Site],
+    premades: u64,
+    designs: List[Plan]
+}
+
+pub fn layout(tx: store.Tx, t: main.Tables, take _arg: ()) -> Result[runner.Answer[Layout],
+    Capacity] {
+    let mut hazards: List[Site] = list.new()
+    let mut designs: List[Plan] = list.new()
+    if let Ok(Some(config)) = store.fetch(tx, t.config, 0u8) {
+        if config.hazards {
+            for h in arena.hazard_sites() {
+                list.push(mut hazards, Site(kind: h.kind, x: h.x, y: h.y, r: h.r))
+            }
+        }
+        for i in 0u64 .. list.len(config.roster.designs) {
+            let d = view config.roster.designs[i]
+            let report = parts.check(d)
+            list.push(mut designs, Plan(name: clone(d.name), dir: roster.dir_name(i), chip: d.chip,
+                hue: d.hue, cost: report.cost, mass: report.mass, steps: parts.chip_steps(d.chip),
+                parts: clone(d.parts)))
+        }
+    }
+    Ok(runner.Answer(value: Layout(arena_r: arena.ARENA_R, pad_r: arena.PAD_R, pad_h: arena.PAD_H,
+        ramp_end: arena.RAMP_END, ramp_half: arena.RAMP_HALF, moat_shrink: arena.MOAT_SHRINK,
+        hazards: take hazards, premades: roster.PREMADES, designs: take designs),
+        covers: runner.covers()))
+}
+
 pub fn snapshot_tick(tick: u64) -> bool {
     tick % 3u64 == 0
 }
@@ -73,7 +131,7 @@ pub fn snapshot_rows(tx: store.Tx, t: main.Tables, caller: runner.Caller, take _
 }
 
 fn pose(slot: u64, b: arena.Bot) -> Pose {
-    Pose(slot: int.narrow(slot), serial: b.serial, design: b.design, mask: b.mask, x: arena.q16(
+    Pose(slot: int.narrow(slot), serial: b.serial, pilot: b.client, design: b.design, mask: b.mask, x: arena.q16(
         b.p.x, 100.0), y: arena.q16(b.p.y, 100.0), z: arena.q16(b.p.z, 100.0), qw: arena.q16(b.q.w,
         32000.0), qx: arena.q16(b.q.x, 32000.0), qy: arena.q16(b.q.y, 32000.0), qz: arena.q16(b.q.z,
         32000.0), score: b.score)
@@ -141,6 +199,6 @@ pub fn published_snapshot(mut client: runner.client.Client, sub: runner.client.S
             Debris(take d) => list.push(mut debris, take d),
         }
     }
-    let Frame(take revision, moat, ..) = take seen.value
+    let runner.client.Seen(value: Frame(revision: take revision, moat: moat, ..), ..) = take seen
     Ok(Snapshot(tick, revision: take revision, moat, bots: take bots, debris: take debris))
 }

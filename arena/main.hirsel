@@ -61,10 +61,10 @@ pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
     let latest = store.declare_table(mut d, "latest_report_by_pilot", std.codec.key_u32(), std.codec.of_u32())?
     let reports = store.declare_table(mut d, "scores_faults", std.codec.key_u32(),
         (std.codec.of() : std.codec.Codec[Report]))?
-    let frame: store.Table[u8, session.Frame] = singleton(mut d, "render_frame", std.codec.of())?
+    let render: store.Table[u8, session.Frame] = singleton(mut d, "render_frame", std.codec.of())?
     let snapshot = store.declare_table(mut d, "render_snapshot", std.codec.key_u16(),
         (std.codec.of() : std.codec.Codec[session.SnapshotRow]))?
-    Ok(Tables(config: take config, state: take state, frame: take frame, snapshot: store.finish(mut d,
+    Ok(Tables(config: take config, state: take state, frame: take render, snapshot: store.finish(mut d,
         take snapshot)?,
         pilots: store.finish(mut d, take pilots)?, owners: store.finish(mut d, take owners)?,
         ecus: store.finish(mut d, take ecus)?, pending: take pending, reports: store.finish(mut d,
@@ -98,7 +98,9 @@ pub fn boot(mut tx: store.Tx, t: Tables, caller: runner.Caller, take config: che
     Ok(0u64)
 }
 
-pub fn input(mut tx: store.Tx, t: Tables, caller: runner.Caller, take command: Input) -> Result[(),
+/// Queues one action for the next frame and returns the caller's pilot number,
+/// which snapshot poses carry for the bot this caller drives.
+pub fn input(mut tx: store.Tx, t: Tables, caller: runner.Caller, take command: Input) -> Result[u32,
     Error] {
     if caller.issuer != directory.arenas.PLAYER && caller.issuer != ADMIN {
         return Error(Forbidden)
@@ -143,7 +145,7 @@ pub fn input(mut tx: store.Tx, t: Tables, caller: runner.Caller, take command: I
     }
     list.push(mut q.items, Ordered(pilot, action: command.action))
     store.put(mut tx, t.pending, 0u8, q) ?=> |_| Store
-    Ok(())
+    Ok(pilot)
 }
 
 pub fn step(mut w: arena.World, items: List[Ordered]) {
@@ -394,7 +396,9 @@ pub fn register(mut r: runner.Registry[session.Access, Tables]) -> Result[(),
     runner.transact_unrecovered(mut r, code.describe(stage), 4194304u64, runner.DEFAULT_STEPS)?
     runner.transact_unrecovered(mut r, code.describe(advance), 33554432u64, runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(session.snapshot_rows), session.snapshot_slots(),
-        1048576u64, runner.DEFAULT_STEPS)
+        1048576u64, runner.DEFAULT_STEPS)?
+    runner.query(mut r, code.describe(session.layout), runner.slots(), 1048576u64,
+        runner.DEFAULT_STEPS)
 }
 
 pub fn replay() -> runner.ReplayEntry[session.Access, Tables] {

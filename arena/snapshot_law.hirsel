@@ -61,7 +61,7 @@ fn world_snapshot(world: arena.World, revision: Bytes) -> session.Snapshot {
     for i in 0u64 .. list.len(world.bots) {
         if world.bots[i].live {
             let bot = view world.bots[i]
-            list.push(mut bots, session.Pose(slot: int.narrow(i), serial: bot.serial,
+            list.push(mut bots, session.Pose(slot: int.narrow(i), serial: bot.serial, pilot: bot.client,
                 design: bot.design, mask: bot.mask, x: arena.q16(bot.p.x, 100.0), y: arena.q16(
                 bot.p.y, 100.0), z: arena.q16(bot.p.z, 100.0), qw: arena.q16(bot.q.w, 32000.0),
                 qx: arena.q16(bot.q.x, 32000.0), qy: arena.q16(bot.q.y, 32000.0), qz: arena.q16(
