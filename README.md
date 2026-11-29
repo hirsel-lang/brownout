@@ -1,6 +1,6 @@
 # Brownout
 
-Build a robot whose brain has to fit on its chip. Brownout is a multiplayer robot arena with 60 Hz physics and a 30 Hz electronic control unit (ECU) in every bot. Holding the high-voltage pad earns points and halves your step budget. The server, simulation and brains are 100% pure Hirsel. Each brain runs inside the arena process with zero containers and zero Wasm.
+Build a robot whose brain has to fit on its chip. Brownout is a multiplayer robot arena with 60 Hz physics and a 30 Hz electronic control unit (ECU) in every bot. Holding the high-voltage pad earns points and halves your step budget. The server, simulation and brains are 100% pure Hirsel. Premade brains run in the arena process. Published player brains run in the workshop's zero-capability `bots` pool.
 
 ## Run the Places
 
@@ -17,14 +17,16 @@ hirsel build . --locked -o bin/brownout
 
 For a container build, supply the same installed toolchain with `docker build --build-context hirsel-toolchain="$HIRSEL_PREFIX" -t brownout .`.
 
-The lobby and arena use separate Disk Stores. Give each instance its own working directory and mount its writable Store under `data/lobby` or `data/arena`. Initialize the lobby and start it on port 8080.
+The lobby, arena and workshop use separate Disk Stores. Give each instance its own working directory and mount its writable Store under `data/lobby`, `data/arena` or `data/workshop`. Initialize the lobby and start it on port 8080.
 
 ```sh
 bin/lobby-place --hirsel-install
 bin/lobby-place
 ```
 
-With the lobby listening on port 8080, install and start the public arena from another terminal.
+Run the workshop in a native host that issues its designated `Loader("bots")` on the same host as the arena. The workshop's private loopback listener is used by the arena tick owner and the lobby's workshop tooling.
+
+With the lobby and workshop listening, install and start the public arena from another terminal.
 
 ```sh
 bin/arena-place --hirsel-install
@@ -35,7 +37,7 @@ The lobby serves the site at `/` and exposes its typed entries at `/hirsel`. Fro
 
 The supplied `arena.hcfg` selects public arena 1. Provision a separate ordinary arena instance for each additional slot (2 through 9), with its own `bots/` assets and Disk Store. Copy the ID, seed, floor and hazard setting returned by creation into its `arena.hcfg`, following the public example. Each instance listens on port 8096 plus its ID and checks the bound player and assignment against the lobby on loopback. Its tick owner advances the 60 Hz world and subscribes to the arena's render rows. The arena commits those rows with the checkpoint every third tick. The tick owner broadcasts the assembled snapshot, tagged with the tick and design revision, through the ephemeral watch-only player Room. A restart resumes the last committed tick, PCG stream, bot memory and queued inputs. The premade design revision binds the roster and the linked brain code.
 
-The lobby serves static files and Runner wire sessions. The public MCP mount and live arena ticks for deployed designs are pending.
+The lobby serves static files and Runner wire sessions. A published ECU replaces the brain of that player's live bot on its next due ECU tick. The arena keeps the selected chassis and its chip budgets. It checkpoints the ECU generation and memory with the physics state. A new generation starts with fresh ECU memory. The public MCP mount is pending.
 
 ## Workshop law
 
@@ -43,11 +45,11 @@ Run from the workspace root after building the closure. The law uses the public 
 
 ```sh
 hirsel test workshop --exact local/workshop@1/law/two_players \
-  --dir "$PWD/workshop/closure" --dir "$PWD/bots" \
+  --dir workshop/closure --dir bots \
   --grant Compiler --grant Loader=bots --grant Clock --set tests.root_limit=268435456
 ```
 
-The workshop declares the `bots` Loader in its program grant. Native test startup on Hirsel `5e47111b` exits 103 while binding that grant, before the law can run.
+Hirsel `51ec1367` accepts a host-issued Loader. Its standalone native entry still omits the Loader table and exits 103 before this law can run.
 
 ## Robot tools
 
@@ -58,11 +60,20 @@ bin/brownout bench --bots 60 --ticks 600
 bin/brownout --hirsel-compiler-worker="$(command -v hirsel)" check bots/wedge/blueprint.json bots/wedge/brain.hirsel
 ```
 
-Set `TMPDIR` to an absolute writable scratch directory. The restart law reads the committed bot assets through its first directory grant and creates and removes both Stores under the second directory grant.
+## Arena laws
+
+The scenarios read the committed bot assets and use a fresh directory for their Stores.
 
 ```sh
+scratch=$(mktemp -d ./brownout-test.XXXXXX)
 hirsel test arena --exact local/arena@1/scenario/seeded_store_restart \
-  --dir "$PWD/bots" --dir "$TMPDIR" --grant Clock --grant Tasks --set tests.root_limit=268435456
+  --dir bots --dir "$scratch" --grant Clock --grant Tasks --set tests.root_limit=268435456
+hirsel test arena --exact local/arena@1/scenario/seeded_snapshot_subscription \
+  --dir bots --dir "$scratch" --grant Clock --grant Tasks \
+  --grant 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 0-65535' \
+  --set tests.root_limit=268435456
+hirsel test arena --filter local/arena@1/tests/ --dir bots --set tests.root_limit=268435456
+rmdir "$scratch"
 ```
 
 ## Spend 100 points

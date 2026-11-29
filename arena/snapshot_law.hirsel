@@ -135,7 +135,8 @@ fn seeded_snapshot_subscription(bots: Dir, scratch: Dir, clock: Clock, tasks: Ta
     for tick in 1u64 .. 13u64 {
         main.step(mut oracle, list.new())
         let reply = result.unwrap(runner.client.call(mut client, runner.client.unrecovered_entry(
-            code.describe(main.advance)), tick, 5000u32))
+            code.describe(main.advance)), main.Advance(tick, inputs: 0u64),
+            5000u32))
         if let Returned(Ok(at)) = reply.answer {
             if at != tick {
                 fail("advance acknowledged a different tick")

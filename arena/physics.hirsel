@@ -85,7 +85,7 @@ const GRID_HALF: f64 = 70.0
 /// One device slot. `at` is the cell centre in the body frame.
 pub type Dev: codec + send { kind: u8, part: u8, face: u8, at: vec.V3, cool: u32, stroke: u32, omega: f64, quiet: u32, spent: f64 }
 
-pub type Bot {
+pub type Bot: codec + send {
     live: bool,
     serial: u32,
     design: u16,
@@ -679,7 +679,7 @@ pub fn sense(w: World, i: u64, steps: u64) -> botapi.abi.Sense {
     botapi.abi.Sense(
         tick: w.tick, steps: steps,
         upside_down: float.lt(b.m.z.z, -0.3), airborne: b.wheels_down == 0 && !b.scraping, on_pad: b.on_pad,
-        browned: b.on_pad || b.emp > 0 || b.zap > 0,
+        browned: b.on_pad || b.emp > 1 || b.zap > 1,
         speed: vec.dot(b.v, b.m.x), yaw_rate: -vec.dot(b.w, b.m.z), tilt: b.m.z.z,
         rim_bearing: rim, rim_range: w.moat_r - r, pad_bearing: bearing(b.m, -ox, -oy), pad_range: r,
         parts: hp, ready: ready, radar: radar, radar_n: count
@@ -696,31 +696,44 @@ fn tidy(c: botapi.abi.Cmd) -> botapi.abi.Cmd {
     out
 }
 
-/// Runs every due ECU. Brains tick at 30 Hz, half the bots on each arena tick.
-pub type CustomTick = scoped[view] fn(u64, mut brains.Mem, botapi.abi.Pilot, botapi.abi.Sense, u64) -> brains.Outcome
+pub type CustomTick = scoped[view] fn(u64, mut brains.Mem, botapi.abi.Pilot, botapi.abi.Sense, u64) -> Option[brains.Outcome]
+
+/// Brains tick at 30 Hz, half the bots on each arena tick.
+pub fn ecu_steps(w: World, i: u64) -> Option[u64] {
+    let b = view w.bots[i]
+    if !b.live || b.stall > 0 || (w.tick + i) % 2 != 0 { return None }
+    let mut steps = parts.chip_steps(b.chip)
+    if b.on_pad { steps = steps / 2 }
+    // The counters decay before the ECU runs.
+    if b.emp > 1 { steps = steps / 2 }
+    if b.zap > 1 { steps = steps / 2 }
+    Some(steps)
+}
+
+fn decay_ecu(mut b: Bot) {
+    if b.emp > 0 { b.emp -= 1 }
+    if b.zap > 0 { b.zap -= 1 }
+    if b.stall > 0 { b.stall -= 1 }
+}
 
 fn think(mut w: World, execute: CustomTick) {
     for i in 0 .. MAX_BOTS {
         if !w.bots[i].live { continue }
-        if w.bots[i].emp > 0 { w.bots[i].emp -= 1 }
-        if w.bots[i].zap > 0 { w.bots[i].zap -= 1 }
-        if w.bots[i].stall > 0 {
-            w.bots[i].stall -= 1
+        let due = ecu_steps(w, i)
+        let Some(steps) = due else {
+            decay_ecu(mut w.bots[i])
             continue
         }
-        if (w.tick + i) % 2 != 0 { continue }
         let chip = w.bots[i].chip
-        let mut steps = parts.chip_steps(chip)
-        if w.bots[i].on_pad { steps = steps / 2 }
-        if w.bots[i].emp > 0 { steps = steps / 2 }
-        if w.bots[i].zap > 0 { steps = steps / 2 }
         w.bots[i].steps = steps
         let s = sense(w, i, steps)
+        decay_ecu(mut w.bots[i])
         let pilot = w.bots[i].pilot
-        let out = if w.bots[i].brain == brains.CUSTOM {
-            execute(int.widen(w.bots[i].design), mut w.mems[i], pilot, s, parts.chip_bytes(chip))
-        } else {
-            brains.run(mut w.mems[i], pilot, s, steps, parts.chip_bytes(chip))
+        let cap = parts.chip_bytes(chip)
+        let custom = execute(i, mut w.mems[i], pilot, s, cap)
+        let out = match custom {
+            Some(answer) => answer,
+            None => brains.run(mut w.mems[i], pilot, s, steps, cap),
         }
         w.brain_runs += 1
         if out.fault != brains.OK {
@@ -1512,17 +1525,23 @@ pub fn step(mut w: World) {
 
 /// The input owner clears retired scores before applying this frame's commands.
 pub fn advance_frame(mut w: World) {
-    advance_with(mut w, scoped fn(_design: u64, mut _mem: brains.Mem, _pilot: botapi.abi.Pilot,
-        _sense: botapi.abi.Sense, _cap: u64) -> brains.Outcome {
-        fail("custom design missing its workshop generation")
-    })
+    advance_with(mut w, scoped fn(_slot: u64, mut _mem: brains.Mem, _pilot: botapi.abi.Pilot,
+        _sense: botapi.abi.Sense, _cap: u64) -> Option[brains.Outcome] { None })
 }
 
 pub fn advance_with(mut w: World, execute: CustomTick) {
+    begin_frame(mut w)
+    finish_frame(mut w, execute)
+}
+
+pub fn begin_frame(mut w: World) {
     w.tick += 1
     moat(mut w)
     upkeep(mut w)
     index(mut w)
+}
+
+pub fn finish_frame(mut w: World, execute: CustomTick) {
     think(mut w, execute)
     let moat_r = w.moat_r
     let table = w.hazards[1]

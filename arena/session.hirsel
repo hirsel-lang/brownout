@@ -75,6 +75,61 @@ pub type Driver: send {
     config: checkpoint.Config
 }
 
+fn dial_workshop(a: Access) -> Result[runner.client.Client, runner.client.CallError] waits {
+    let mut keys: List[Bytes] = list.with_capacity(1u64)
+    let entry = runner.client.granted_entry(code.describe(workshop.execute))
+    list.push(mut keys, runner.client.entry_key(entry))
+    runner.client.client_at(a.net, a.clock, a.random, keys, std.wsock.defaults(),
+        workshop.address(), b"localhost", Some(b""), None, 5000u64)
+}
+
+fn apply_ecu(mut connected: Option[runner.client.Client], a: Access, take step: workshop.Tick)
+    -> Result[Option[workshop.Actuation], String] waits {
+    let mut client = match replace(mut connected, None) {
+        Some(take existing) => take existing,
+        None => dial_workshop(a) ?=> |_| "workshop unavailable",
+    }
+    let reply = runner.client.call(mut client, runner.client.granted_entry(code.describe(
+        workshop.execute)), take step, 5000u32)
+    let Ok(runner.client.Replied(answer: Returned(take answer), ..)) = take reply else {
+        runner.client.close(take client)
+        return Error("workshop call did not complete")
+    }
+    connected = Some(take client)
+    take answer
+}
+
+type PrepareError = Arena | Workshop
+
+fn prepare_tick(mut client: runner.client.Client,
+    mut workshop_client: Option[runner.client.Client], a: Access, tick: u64)
+    -> Result[main.Advance, PrepareError] waits {
+    let mut request = main.Prepare(tick, slot: 0u64, inputs: None)
+    loop {
+        let planned = runner.client.call(mut client, runner.client.unrecovered_entry(code.describe(
+            main.prepare)), request, 5000u32)
+        let Ok(runner.client.Replied(answer: Returned(Ok(take frame)), ..)) = take planned else {
+            return Error(Arena)
+        }
+        if list.len(frame.ecus) != 0 {
+            let mut ecus: List[main.EcuResult] = list.with_capacity(list.len(frame.ecus))
+            for ecu in frame.ecus {
+                let applied = apply_ecu(mut workshop_client, a, clone(ecu.call)) ?=> |_| Workshop
+                list.push(mut ecus, main.EcuResult(slot: ecu.slot, result: take applied))
+            }
+            let written = runner.client.call(mut client, runner.client.unrecovered_entry(
+                code.describe(main.stage)), main.Stage(tick, ecus: take ecus), 5000u32)
+            if let Ok(runner.client.Replied(answer: Returned(Ok(())), ..)) = written {} else {
+                return Error(Arena)
+            }
+        }
+        let Some(slot) = frame.next else {
+            return Ok(main.Advance(tick, inputs: frame.inputs))
+        }
+        request = main.Prepare(tick, slot, inputs: Some(frame.inputs))
+    }
+}
+
 pub fn drive(take job: Driver) -> bool waits {
     let a = view job.access
     let address = loop {
@@ -116,6 +171,7 @@ pub fn drive(take job: Driver) -> bool waits {
         }
         list.clear(mut incoming)
     }
+    let mut workshop_client: Option[runner.client.Client] = None
     let mut due = host.mono_ns(a.clock)
     loop {
         due += main.TICK_NS
@@ -123,8 +179,17 @@ pub fn drive(take job: Driver) -> bool waits {
         if now < due {
             std.clock.sleep_ns(a.clock, due - now)
         }
+        let request = match prepare_tick(mut client, mut workshop_client, a, tick + 1u64) {
+            Ok(take prepared) => take prepared,
+            Error(Arena) => return false,
+            Error(Workshop) => {
+                // Prepare restarts this frame from its committed checkpoint.
+                due = host.mono_ns(a.clock)
+                continue
+            },
+        }
         let done = runner.client.call(mut client, runner.client.unrecovered_entry(code.describe(
-            main.advance)), tick + 1u64, 5000u32)
+            main.advance)), take request, 5000u32)
         let Ok(runner.client.Replied(answer: Returned(Ok(next)), version)) = done else {
             return false
         }

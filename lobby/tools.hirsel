@@ -58,14 +58,14 @@ type Status: codec {
     fight: Option[game.main.Report]
 }
 
-fn run(player: Player, take op: workshop.main.Operation, bp: String, source: String) ->
+fn run(player: Player, take op: game.workshop.Operation, bp: String, source: String) ->
     mcp.server.Step waits {
-    let Ok(take conn) = connect(player, workshop.main.address(), player.app.workshop_keys) else {
+    let Ok(take conn) = connect(player, game.workshop.address(), player.app.workshop_keys) else {
         return ToolError("workshop unavailable")
     }
     let mut client = take conn
     let done = runner.client.call(mut client, runner.client.granted_entry(code.describe(
-        workshop.main.submit)), workshop.main.Submission(operation: take op, blueprint: string.from(
+        workshop.main.submit)), game.workshop.Submission(operation: take op, blueprint: string.from(
         bp), source: string.from(source)), 60000u32)
     runner.client.close(take client)
     match take done {
@@ -144,7 +144,7 @@ fn rules(mut _call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Playe
 fn report(mut _call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player]) ->
     mcp.server.Step waits {
     let p = mcp.server.context(who)
-    let Ok(take wc) = connect(p, workshop.main.address(), p.app.workshop_keys) else {
+    let Ok(take wc) = connect(p, game.workshop.address(), p.app.workshop_keys) else {
         return ToolError("workshop unavailable")
     }
     let mut workshop_client = take wc

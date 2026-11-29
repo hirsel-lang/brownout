@@ -1,5 +1,7 @@
 const RESTART: u64 = 60u64
 
+const PAD_PILOT: u32 = 99u32
+
 fn clock_owner() -> store.Caller {
     store.Caller(issuer: main.TICK_OWNER, subject: b"tick")
 }
@@ -37,6 +39,8 @@ fn seed_pad(mut db: store.Db, t: main.Tables, w: arena.World) waits {
     let initial: (main.Tables, checkpoint.Image) = (clone(t), checkpoint.image(w))
     let written = store.run(mut db, None, initial, fn(mut tx: store.Tx, state: (main.Tables,
         checkpoint.Image)) -> Result[(), main.Error] {
+        store.put(mut tx, state.0 .pilots, b"pad-pilot", PAD_PILOT) ?=> |_| Store
+        store.put(mut tx, state.0 .owners, PAD_PILOT, b"pad-pilot") ?=> |_| Store
         store.put(mut tx, state.0 .state, 0u8, state.1) ?=> |_| Store
         Ok(())
     })
@@ -56,7 +60,15 @@ fn advance_store(mut db: store.Db, t: main.Tables, tick: u64) waits {
     let args: (main.Tables, u64) = (clone(t), tick)
     let done = store.run(mut db, None, args, fn(mut tx: store.Tx, env: (main.Tables, u64)) ->
         Result[u64, main.Error] {
-        main.advance(mut tx, env.0, clock_owner(), env.1)
+        let prepared = main.prepare(mut tx, env.0, clock_owner(), main.Prepare(tick: env.1,
+            slot: 0u64, inputs: None))?
+        let mut ecus: List[main.EcuResult] = list.new()
+        for ecu in prepared.ecus {
+            list.push(mut ecus, main.EcuResult(slot: ecu.slot, result: None))
+        }
+        main.stage(mut tx, env.0, clock_owner(), main.Stage(tick: prepared.tick, ecus: take ecus))?
+        main.advance(mut tx, env.0, clock_owner(), main.Advance(tick: prepared.tick,
+            inputs: prepared.inputs))
     })
     if committed(mut db, take done) != tick {
         fail("store advanced to a different tick")
@@ -119,8 +131,8 @@ fn seeded_store_restart(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks) -> 
         floor: 2u64, hazards: true, roster: take catalog)
     let mut oracle = checkpoint.initial(config)
     // A stationary pilot holds the scoring pad and runs its ECU before restart.
-    let pad = option.unwrap(arena.spawn_at(mut oracle, roster.PLOW, 0.0, 0.0, 0.0, 99u32))
-    arena.steer(mut oracle, pad, 99u32, 0.0, 0.0, false, true)
+    let pad = option.unwrap(arena.spawn_at(mut oracle, roster.PLOW, 0.0, 0.0, 0.0, PAD_PILOT))
+    arena.steer(mut oracle, pad, PAD_PILOT, 0.0, 0.0, false, true)
     initialize(mut a, ta, config)
     seed_pad(mut a, ta, oracle)
     config.id = 2u64

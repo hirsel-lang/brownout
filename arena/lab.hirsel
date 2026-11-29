@@ -33,9 +33,10 @@ fn world(catalog: roster.Roster, design: parts.Design, seed: u64, quiet: bool) -
 
 fn step(mut w: arena.World, entry: CodeSlot[botapi.abi.Entry]) {
     list.clear(mut w.retired)
-    arena.advance_with(mut w, scoped fn(_design: u64, mut mem: brains.Mem, p: botapi.abi.Pilot,
-        sense: botapi.abi.Sense, cap: u64) -> brains.Outcome {
-        brains.custom(entry, mut mem, p, sense, cap)
+    arena.advance_with(mut w, scoped fn(_slot: u64, mut mem: brains.Mem, p: botapi.abi.Pilot,
+        sense: botapi.abi.Sense, cap: u64) -> Option[brains.Outcome] {
+        let custom = if let Custom(_, _) = view mem { true } else { false }
+        if custom { Some(brains.custom(entry, mut mem, p, sense, cap)) } else { None }
     })
 }
 

@@ -34,12 +34,14 @@ pub type Tables: shareable + send {
     state: store.Table[u8, checkpoint.Image],
     snapshot: store.Table[u16, session.SnapshotRow],
     pilots: store.Table[Bytes, u32],
+    owners: store.Table[u32, Bytes],
+    ecus: store.Table[u16, Staged],
     pending: store.Table[u8, Queue],
     reports: store.Table[u32, Report],
     latest_by_pilot: store.Table[u32, u32],
 }
 
-pub type Error: codec + send = Forbidden | WrongArena | Invalid | Busy | Closed | Store
+pub type Error: codec + send = Forbidden | WrongArena | Invalid | Busy | Closed | Workshop | Store
 
 fn singleton[V: codec](mut d: store.Declare, name: String, codec: std.codec.Codec[V]) -> Result[
     store.Table[u8, V], store.Error] {
@@ -51,14 +53,18 @@ pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
     let config: store.Table[u8, checkpoint.Config] = singleton(mut d, "config", std.codec.of())?
     let state: store.Table[u8, checkpoint.Image] = singleton(mut d, "checkpoint", std.codec.of())?
     let pending: store.Table[u8, Queue] = singleton(mut d, "ordered_inputs", std.codec.of())?
+    let ecus = store.declare_table(mut d, "ecu_actuations", std.codec.key_u16(),
+        (std.codec.of() : std.codec.Codec[Staged]))?
     let pilots = store.declare_table(mut d, "ownership", std.codec.key_bytes(), std.codec.of_u32())?
+    let owners = store.declare_table(mut d, "pilot_owners", std.codec.key_u32(), std.codec.of_bytes())?
     let latest = store.declare_table(mut d, "latest_report_by_pilot", std.codec.key_u32(), std.codec.of_u32())?
     let reports = store.declare_table(mut d, "scores_faults", std.codec.key_u32(),
         (std.codec.of() : std.codec.Codec[Report]))?
     let snapshot = store.declare_table(mut d, "render_snapshot", std.codec.key_u16(),
         (std.codec.of() : std.codec.Codec[session.SnapshotRow]))?
     Ok(Tables(config: take config, state: take state, snapshot: store.finish(mut d, take snapshot)?,
-        pilots: store.finish(mut d, take pilots)?, pending: take pending, reports: store.finish(mut d,
+        pilots: store.finish(mut d, take pilots)?, owners: store.finish(mut d, take owners)?,
+        ecus: store.finish(mut d, take ecus)?, pending: take pending, reports: store.finish(mut d,
         take reports)?, latest_by_pilot: store.finish(mut d, take latest)?))
 }
 
@@ -128,6 +134,7 @@ pub fn input(mut tx: store.Tx, t: Tables, caller: runner.Caller, take command: I
             }
             q.next_pilot += 1u32
             store.put(mut tx, t.pilots, caller.subject, n) ?=> |_| Store
+            store.put(mut tx, t.owners, n, caller.subject) ?=> |_| Store
             n
         }
     }
@@ -137,9 +144,15 @@ pub fn input(mut tx: store.Tx, t: Tables, caller: runner.Caller, take command: I
 }
 
 pub fn step(mut w: arena.World, items: List[Ordered]) {
+    apply_inputs(mut w, items, list.len(items))
+    arena.advance_frame(mut w)
+}
+
+fn apply_inputs(mut w: arena.World, items: List[Ordered], count: u64) {
     list.clear(mut w.retired)
     list.clear(mut w.events)
-    for order in items {
+    for j in 0u64 .. count {
+        let order = items[j]
         let pilot = order.pilot
         let old = arena.bot_of(w, pilot)
         match order.action {
@@ -172,28 +185,168 @@ pub fn step(mut w: arena.World, items: List[Ordered]) {
             },
         }
     }
-    arena.advance_frame(mut w)
 }
 
-pub fn advance(mut tx: store.Tx, t: Tables, caller: runner.Caller, take at: u64) -> Result[u64,
-    Error] {
-    if caller.issuer != TICK_OWNER {
-        return Error(Forbidden)
+pub type Prepare: codec + send {
+    tick: u64,
+    slot: u64,
+    inputs: Option[u64],
+}
+
+pub type EcuInput: codec + send {
+    slot: u16,
+    call: workshop.Tick,
+}
+
+pub type Prepared: codec + send {
+    tick: u64,
+    inputs: u64,
+    next: Option[u64],
+    ecus: List[EcuInput],
+}
+
+pub type EcuResult: codec + send {
+    slot: u16,
+    result: Option[workshop.Actuation],
+}
+
+pub type Stage: codec + send {
+    tick: u64,
+    ecus: List[EcuResult],
+}
+
+pub type Staged: codec + send {
+    tick: u64,
+    result: Option[workshop.Actuation],
+}
+
+pub type Advance: codec + send {
+    tick: u64,
+    inputs: u64,
+}
+
+fn clear_ecus(mut tx: store.Tx, t: Tables) -> Result[(), Error] {
+    let mut keys: List[u16] = list.new()
+    {
+        let mut rows = store.range(tx, t.ecus, Unbounded, Unbounded) ?=> |_| Store
+        while let Some((slot, _)) = store.next_in(tx, mut rows) ?=> |_| Store {
+            list.push(mut keys, slot)
+        }
     }
-    let Some(config) = store.fetch(tx, t.config, 0u8) ?=> |_| Store else {
+    for slot in keys {
+        let _ = store.delete(mut tx, t.ecus, slot) ?=> |_| Store
+    }
+    Ok(())
+}
+
+fn frame(tx: store.Tx, t: Tables, at: u64) -> Result[(checkpoint.Config, checkpoint.Image, Queue),
+    Error] {
+    let Some(take config) = store.fetch(tx, t.config, 0u8) ?=> |_| Store else {
         return Error(Closed)
     }
-    let Some(saved) = store.fetch(tx, t.state, 0u8) ?=> |_| Store else {
+    let Some(take saved) = store.fetch(tx, t.state, 0u8) ?=> |_| Store else {
         return Error(Store)
     }
     if at != saved.tick + 1u64 {
         return Error(Invalid)
     }
-    let Some(queue) = store.fetch(tx, t.pending, 0u8) ?=> |_| Store else {
+    let Some(take queue) = store.fetch(tx, t.pending, 0u8) ?=> |_| Store else {
         return Error(Store)
     }
+    Ok((take config, take saved, take queue))
+}
+
+pub fn prepare(mut tx: store.Tx, t: Tables, caller: runner.Caller, take request: Prepare) ->
+    Result[Prepared, Error] {
+    if caller.issuer != TICK_OWNER {
+        return Error(Forbidden)
+    }
+    let (take config, take saved, take queue) = frame(tx, t, request.tick)?
+    let inputs = match request.inputs {
+        Some(count) => count,
+        None => {
+            clear_ecus(mut tx, t)?
+            list.len(queue.items)
+        },
+    }
+    if inputs > list.len(queue.items) { return Error(Invalid) }
     let mut w = checkpoint.resume(config, saved)
-    step(mut w, queue.items)
+    apply_inputs(mut w, queue.items, inputs)
+    arena.begin_frame(mut w)
+    let mut ecus: List[EcuInput] = list.new()
+    let mut next: Option[u64] = None
+    let codec: std.codec.Codec[EcuInput] = std.codec.of()
+    // Leave room for the Runner envelope, the result tag and page metadata.
+    let payload = runner.DONE_MAX - 128u64
+    let mut filled = 0u64
+    for i in request.slot .. list.len(w.bots) {
+        let b = view w.bots[i]
+        if b.client == 0 { continue }
+        let Some(steps) = arena.ecu_steps(w, i) else { continue }
+        let Some(take owner) = store.fetch(tx, t.owners, b.client) ?=> |_| Store else {
+            return Error(Store)
+        }
+        let (generation, take memory): (u64, Option[Bytes]) = match w.mems[i] {
+            Custom(n, prior) => (n, clone(prior)),
+            _ => (0u64, None),
+        }
+        let call = EcuInput(slot: int.narrow(i), call: workshop.Tick(owner: take owner,
+            chip: b.chip, pilot: b.pilot, sense: arena.sense(w, i, steps), generation,
+            memory: take memory))
+        let size = std.codec.encoded_len(codec, call) ?=> |_| Workshop
+        if size > payload { return Error(Workshop) }
+        if size > payload - filled {
+            next = Some(i)
+            break
+        }
+        filled += size
+        list.push(mut ecus, take call)
+    }
+    Ok(Prepared(tick: request.tick, inputs, next, ecus: take ecus))
+}
+
+pub fn stage(mut tx: store.Tx, t: Tables, caller: runner.Caller, take request: Stage) ->
+    Result[(), Error] {
+    if caller.issuer != TICK_OWNER { return Error(Forbidden) }
+    for ecu in request.ecus {
+        store.put(mut tx, t.ecus, ecu.slot, Staged(tick: request.tick, result: clone(ecu.result)))
+            ?=> |_| Store
+    }
+    Ok(())
+}
+
+pub fn advance(mut tx: store.Tx, t: Tables, caller: runner.Caller, take request: Advance) ->
+    Result[u64, Error] {
+    if caller.issuer != TICK_OWNER {
+        return Error(Forbidden)
+    }
+    let at = request.tick
+    let (take config, take saved, take queue) = frame(tx, t, at)?
+    if request.inputs > list.len(queue.items) {
+        return Error(Invalid)
+    }
+    let mut w = checkpoint.resume(config, saved)
+    apply_inputs(mut w, queue.items, request.inputs)
+    arena.begin_frame(mut w)
+    let mut selected: Map[u64, workshop.Actuation] = map.new()
+    for i in 0u64 .. list.len(w.bots) {
+        if w.bots[i].client == 0 || arena.ecu_steps(w, i) == None { continue }
+        let Some(staged) = store.fetch(tx, t.ecus, int.narrow(i)) ?=> |_| Store else {
+            return Error(Workshop)
+        }
+        if staged.tick != at { return Error(Workshop) }
+        match staged.result {
+            Some(cmd) => map.insert(mut selected, i, clone(cmd)),
+            None => if let Custom(_, _) = view w.mems[i] { return Error(Workshop) },
+        }
+    }
+    clear_ecus(mut tx, t)?
+    arena.finish_frame(mut w, scoped fn(slot: u64, mut mem: brains.Mem, _pilot: botapi.abi.Pilot,
+        _sense: botapi.abi.Sense, _cap: u64) -> Option[brains.Outcome] {
+        let Some(answer) = map.get(selected, slot) else { return None }
+        mem = Custom(answer.generation, clone(answer.memory))
+        Some(brains.Outcome(cmd: answer.cmd, fault: answer.fault, site: answer.site))
+    })
     for retired in w.retired {
         if retired.pilot != 0 { store.put(mut tx, t.latest_by_pilot, retired.pilot, retired.serial) ?=> |_| Store }
         store.put(mut tx, t.reports, retired.serial, Report(tick: at,
@@ -210,8 +363,13 @@ pub fn advance(mut tx: store.Tx, t: Tables, caller: runner.Caller, take at: u64)
     if session.snapshot_tick(at) {
         session.write_snapshot(mut tx, t.snapshot, w, config.revision) ?=> |_| Store
     }
+    // Inputs appended while the workshop ran belong to the next frame.
+    let mut pending: List[Ordered] = list.with_capacity(list.len(queue.items) - request.inputs)
+    for i in request.inputs .. list.len(queue.items) {
+        list.push(mut pending, queue.items[i])
+    }
     store.put(mut tx, t.pending, 0u8, Queue(next_pilot: queue.next_pilot,
-        items: list.new())) ?=> |_| Store
+        items: take pending)) ?=> |_| Store
     Ok(at)
 }
 
@@ -229,6 +387,8 @@ pub fn register(mut r: runner.Registry[session.Access, Tables]) -> Result[(),
     runner.transact_unrecovered(mut r, code.describe(fight_report), 65536u64, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(input), 2097152u64, runner.DEFAULT_STEPS)?
     runner.transact_unrecovered(mut r, code.describe(boot), 16777216u64, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(prepare), 33554432u64, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(stage), 4194304u64, runner.DEFAULT_STEPS)?
     runner.transact_unrecovered(mut r, code.describe(advance), 33554432u64, runner.DEFAULT_STEPS)?
     runner.query_as(mut r, code.describe(session.snapshot_rows), session.snapshot_slots(),
         1048576u64, runner.DEFAULT_STEPS)

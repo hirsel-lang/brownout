@@ -23,7 +23,8 @@ fn check_brain(c: Compiler, plan: compiler.ModuleClosure, source: String) -> com
     }
 }
 
-fn reports(clock: Clock, bots: Dir, a: store.Caller, b: store.Caller) waits {
+fn reports(clock: Clock, bots: Dir, a: store.Caller, b: store.Caller, live: Map[Bytes,
+    main.Live]) waits {
     let mut db = result.unwrap(store.memory(clock, provide.random(7004u64), store.writer_opening(
         Memory, 67108864u64, store.default_settings())))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, game.main.schema))
@@ -43,31 +44,65 @@ fn reports(clock: Clock, bots: Dir, a: store.Caller, b: store.Caller) waits {
     let input_args: (game.main.Tables, store.Caller) = (clone(tables), clone(a))
     let input = store.run(mut db, None, input_args, fn(mut tx: store.Tx, env: (game.main.Tables,
         store.Caller)) -> Result[(), game.main.Error] {
-        game.main.input(mut tx, env.0, env.1, game.main.Input(arena_id: 1u64, action: Spawn(0u16)))
+        game.main.input(mut tx, env.0, env.1, game.main.Input(arena_id: 1u64, action: Spawn(1u16)))
     })
     let Ok(Committed(_)) = input else {
         fail("player spawn failed")
     }
-    let ticked_args: (game.main.Tables, store.Caller) = (clone(tables), take author)
-    let ticked = store.run(mut db, None, ticked_args, fn(mut tx: store.Tx, env: (game.main.Tables,
-        store.Caller)) -> Result[u64, game.main.Error] {
-        game.main.advance(mut tx, env.0, env.1, 1u64)
+    for tick in 1u64 .. 3 {
+        let plan_args: (game.main.Tables, store.Caller, u64) = (clone(tables), clone(author), tick)
+        let planned = store.run(mut db, None, take plan_args,
+            fn(mut tx: store.Tx, env: (game.main.Tables, store.Caller, u64)) -> Result[
+                game.main.Prepared, game.main.Error] {
+            game.main.prepare(mut tx, env.0, env.1, game.main.Prepare(tick: env.2, slot: 0u64,
+                inputs: None))
+        })
+        let Ok(Committed(store.Done(value: take frame, ..))) = take planned else {
+            fail("arena prepare failed")
+        }
+        let mut ecus: List[game.main.EcuResult] = list.new()
+        for ecu in frame.ecus {
+            let fit = option.unwrap(map.get(live, ecu.call.owner))
+            list.push(mut ecus, game.main.EcuResult(slot: ecu.slot, result: Some(main.actuate(fit, ecu.call))))
+        }
+        let request = game.main.Advance(tick: frame.tick, inputs: frame.inputs)
+        let tick_args: (game.main.Tables, store.Caller, game.main.Advance, game.main.Stage) =
+            (clone(tables), clone(author), request, game.main.Stage(tick, ecus: take ecus))
+        let ticked = store.run(mut db, None, take tick_args,
+            fn(mut tx: store.Tx, env: (game.main.Tables, store.Caller, game.main.Advance,
+                game.main.Stage)) -> Result[u64, game.main.Error] {
+            game.main.stage(mut tx, env.0, env.1, clone(env.3))?
+            game.main.advance(mut tx, env.0, env.1, env.2)
+        })
+        let Ok(Committed(_)) = ticked else {
+            fail("arena advance failed")
+        }
+    }
+    let state_tables: game.main.Tables = clone(tables)
+    let read = store.run(mut db, None, take state_tables,
+        fn(mut tx: store.Tx, t: game.main.Tables) -> Result[Option[game.checkpoint.Image],
+            store.Error] {
+        store.fetch(tx, t.state, 0u8)
     })
-    let Ok(Committed(_)) = ticked else {
-        fail("arena advance failed")
+    let Ok(Committed(store.Done(value: Some(saved), ..))) = read else {
+        fail("arena did not save the frame")
+    }
+    let bot = view saved.bodies[0].bot
+    if !float.eq(bot.cmd.left, 0.5) || !float.eq(bot.cmd.right, -0.5) {
+        fail("the published ECU did not drive the live arena bot")
     }
     let players: Inline[(store.Caller, bool), 2] =[(clone(a), true), (clone(b), false)]
     for (caller, owns) in players {
         let read_args: (game.main.Tables, store.Caller) = (clone(tables), clone(caller))
-        let read = store.run(mut db, None, read_args, fn(mut tx: store.Tx, env: (game.main.Tables,
+        let own_report = store.run(mut db, None, read_args, fn(mut tx: store.Tx, env: (game.main.Tables,
             store.Caller)) -> Result[Option[game.main.Report], game.main.Error] {
             game.main.fight_report(mut tx, env.0, env.1, ())
         })
-        let Ok(Committed(store.Done(value, ..))) = read else {
+        let Ok(Committed(store.Done(value, ..))) = own_report else {
             fail("report query failed")
         }
         match value {
-            Some(report) => if !owns || report.tick != 1 || report.standing.pilot == 0 {
+            Some(report) => if !owns || report.tick != 2 || report.standing.pilot == 0 {
                 fail("private report has the wrong player or tick")
             },
             None => if owns {
@@ -86,24 +121,21 @@ type Counter: codec {
 fn two_players(assets: Dir, bots: Dir, c: Compiler, loader: Loader, clock: Clock) -> Result[(),
     ()] waits {
     let plan = result.unwrap(build.closure(assets))
-    let source = result.unwrap(std.file.read_string(bots, "wedge/brain.hirsel"))
+    let source = "pub type Memory: codec { n: u64 }\npub fn boot() -> Memory { Memory(n: 0u64) }\npub fn tick(_p: botapi.abi.Pilot, _s: botapi.abi.Sense, m: Memory) ->\n    (botapi.abi.Cmd, Memory) {\n    let mut cmd = botapi.abi.idle()\n    cmd.left = 0.5\n    cmd.right = -0.5\n    (cmd, Memory(n: m.n + 1u64))\n}\n"
     let candidate = result.unwrap(build.assess(c, plan, source))
     let mut token: Bytes = list.new()
     list.fill(mut token, 32u64, 7u8)
     let a = result.unwrap(directory.arenas.player(token)).caller
     token[0] = 8u8
     let b = result.unwrap(directory.arenas.player(token)).caller
-    reports(clock, bots, a, b)
     let mut db = result.unwrap(store.memory(clock, provide.random(7003u64), store.writer_opening(
         Memory, 67108864u64, store.default_settings())))
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, entries.schema))
     let blueprint = result.unwrap(std.file.read_string(bots, "wedge/blueprint.json"))
-    let design = entries.Design(chip: result.unwrap(game.parts.parse(blueprint)).chip,
-        revision: build.revision(candidate), blueprint: take blueprint, source: clone(source))
+    let design = game.workshop.Design(revision: build.revision(candidate), blueprint: take blueprint, source: clone(source))
     let mut live: Map[Bytes, main.Live] = map.new()
-    let saved = main.install(loader, mut live, a.subject, take design, candidate.key,
-        candidate.entry, scoped fn(subject: Bytes, take selected: entries.Design) ->
-        main.Reply waits {
+    let saved = main.install(c, loader, mut live, a.subject, take design, candidate, scoped fn(subject: Bytes, take selected: game.workshop.Design) ->
+        game.workshop.Reply waits {
         let args: (entries.Tables, entries.Publish) = (clone(tables), entries.Publish(owner: clone(
             subject), design: take selected))
         let result = store.run(mut db, None, args, fn(mut tx: store.Tx, env: (entries.Tables,
@@ -122,6 +154,7 @@ fn two_players(assets: Dir, bots: Dir, c: Compiler, loader: Loader, clock: Clock
     if let Some(_) = deployment(mut db, tables, b) {
         fail("second player saw the first design")
     }
+    reports(clock, bots, a, b, live)
     let mut world = result.unwrap(game.roster.arena(bots, 7003u64))
     let slot = option.unwrap(game.spawn_at(mut world, game.roster.WEDGE, 0.0, 0.0, 0.0, 1u32))
     let chip = world.bots[slot].chip
@@ -130,8 +163,8 @@ fn two_players(assets: Dir, bots: Dir, c: Compiler, loader: Loader, clock: Clock
     let mut mem = game.brains.boot(game.brains.CUSTOM)
     let first = game.brains.custom(option.unwrap(map.get(live, a.subject)).entry, mut mem, pilot,
         sense, game.parts.chip_bytes(chip))
-    if first.fault != game.brains.OK || !float.eq(first.cmd.left, 1.0) {
-        fail("deployed wedge did not drive")
+    if first.fault != game.brains.OK || !float.eq(first.cmd.left, 0.5) {
+        fail("deployed ECU did not drive")
     }
     let mut bad = string.from(source)
     string.push(mut bad, "\npub fn edit() -> u64 { false }\n")
@@ -143,27 +176,27 @@ fn two_players(assets: Dir, bots: Dir, c: Compiler, loader: Loader, clock: Clock
         fail("edit lost its source position")
     }
     let Some(prior) = deployment(mut db, tables, a) else {
-        fail("invalid edit unpublished wedge")
+        fail("invalid edit removed the published ECU")
     }
     if prior.generation != 1 || prior.revision.digest != build.revision(candidate).digest {
-        fail("invalid edit replaced wedge")
+        fail("invalid edit replaced the published ECU")
     }
     let next = game.brains.custom(option.unwrap(map.get(live, a.subject)).entry, mut mem, pilot,
         sense, game.parts.chip_bytes(chip))
-    if next.fault != game.brains.OK || !float.eq(next.cmd.right, 1.0) {
+    if next.fault != game.brains.OK || !float.eq(next.cmd.right, -0.5) {
         fail("last good ECU stopped")
     }
     for (path, expected) in[("gremlin_loop/brain.hirsel", game.brains.OUT_OF_TIME), (
         "gremlin_div/brain.hirsel", game.brains.DIVISION), ("gremlin_oom/brain.hirsel",
         game.brains.CAPACITY)] {
         let gremlin = check_brain(c, plan, result.unwrap(std.file.read_string(bots, path)))
-        let hostile = result.unwrap(build.load(loader, gremlin))
+        let hostile = result.unwrap(build.load(c, loader, gremlin))
         let mut prior_bytes: Bytes = list.new()
         result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[Counter]), Counter(
             n: 37u64), mut prior_bytes))
-        mem = Custom(Some(clone(prior_bytes)))
+        mem = Custom(0u64, Some(clone(prior_bytes)))
         let out = game.brains.custom(hostile, mut mem, pilot, sense, game.parts.chip_bytes(chip))
-        let Custom(Some(after)) = view mem else {
+        let Custom(0u64, Some(after)) = view mem else {
             fail("fault dropped memory")
         }
         if out.fault != expected || after != prior_bytes || !float.eq(out.cmd.left, 0.0) ||

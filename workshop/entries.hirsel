@@ -1,31 +1,18 @@
 pub const WRITER: u8 = 5u8
 
-pub type Revision: codec + send {
-    key: Bytes,
-    digest: Bytes,
-    entry: Bytes,
-}
-
-pub type Design: codec + send {
-    chip: u8,
-    revision: Revision,
-    blueprint: String,
-    source: String,
-}
-
 pub type Deployment: codec + send {
     generation: u64,
-    design: Design,
+    design: game.workshop.Design,
 }
 
 pub type Ready: codec + send {
     generation: u64,
-    revision: Revision
+    revision: game.workshop.Revision
 }
 
 pub type Publish: codec + send {
     owner: Bytes,
-    design: Design,
+    design: game.workshop.Design,
 }
 
 pub type Tables: shareable + send {
@@ -68,10 +55,22 @@ pub fn readiness(mut tx: store.Tx, t: Tables, caller: runner.Caller, take _arg: 
     if caller.issuer != directory.arenas.PLAYER {
         return Error(Forbidden)
     }
-    let Some(record) = store.fetch(tx, t.deployed, caller.subject) ?=> |_| Store else {
+    ready(tx, t, caller.subject)
+}
+
+fn ready(tx: store.Tx, t: Tables, owner: Bytes) -> Result[Option[Ready], Error] {
+    let Some(record) = store.fetch(tx, t.deployed, owner) ?=> |_| Store else {
         return Ok(None)
     }
-    Ok(Some(Ready(generation: record.generation, revision: clone(record.design.revision))))
+    Ok(Some(Ready(generation: record.generation, revision: record.design.revision)))
+}
+
+pub fn selection(mut tx: store.Tx, t: Tables, caller: runner.Caller, take owner: Bytes) ->
+    Result[Option[Ready], Error] {
+    if caller.issuer != WRITER {
+        return Error(Forbidden)
+    }
+    ready(tx, t, owner)
 }
 
 pub type Page: codec + send {
@@ -83,8 +82,6 @@ pub type Page: codec + send {
 pub type Source: codec + send {
     bytes_in: Bytes,
     end: bool,
-    chip: u8,
-    revision: Revision
 }
 
 /// Recover the published source in pages that fit a Runner reply. Each read is
@@ -106,6 +103,5 @@ pub fn read_source(mut tx: store.Tx, t: Tables, caller: runner.Caller, take page
     for i in page.offset .. stop {
         list.push(mut chunk, bytes_in[i])
     }
-    Ok(Some(Source(bytes_in: take chunk, end: stop == list.len(bytes_in), chip: record.design.chip,
-        revision: clone(record.design.revision))))
+    Ok(Some(Source(bytes_in: take chunk, end: stop == list.len(bytes_in))))
 }

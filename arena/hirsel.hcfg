@@ -15,6 +15,7 @@ pkg_v1.Package(
         ("snapshot_law.hirsel", "scenario"),
         ("session.hirsel", "session"),
         ("snapshot.hirsel", "session"),
+        ("workshop.hirsel", "workshop"),
         ("main.hirsel", "main"),
         ("place.hirsel", "main"),
     ],
@@ -39,6 +40,6 @@ pkg_v1.Package(
     program: Some(Program(exports: Some([("replay", Export(role: Replay, function: "replay"))]),
         grants: Some([Dir("data/arena"), Dir("."), Clock, Random, Tasks, Process, Stderr,
             Net(Listen(cidr: "0.0.0.0/0", first_port: 8097, last_port: 8105)),
-            Net(Connect(cidr: "127.0.0.1/32", first_port: 8080, last_port: 8105)),
+            Net(Connect(cidr: "127.0.0.1/32", first_port: 8080, last_port: 8106)),
         ]))),
 )

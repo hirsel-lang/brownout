@@ -9,49 +9,23 @@ type Runtime: send {
     writer: Bytes,
 }
 
-pub type Access: send {
-    jobs: Sender[Job],
-    writer: Bytes,
-    compiler: Compiler,
-    loader: Loader,
-    assets: Dir
-}
-
-pub type Tick: codec + send {
-    generation: u64,
-    pilot: botapi.abi.Pilot,
-    sense: frame.Sense,
-    memory: Option[Bytes],
-}
-
-pub type Actuation: codec + send {
-    cmd: frame.Command,
-    memory: Option[Bytes],
-    fault: u8,
-    site: u64,
-}
-
-pub type Job: send = Fit(Bytes, entries.Design, Inline[u8, 32], Inline[u8, 32], Sender[Reply])
-    | Run(Bytes, Tick, Sender[Result[Actuation, String]])
-
 pub type Live {
     entry: CodeSlot[botapi.abi.Entry],
     generation: u64,
-    chip: u8
 }
 
 /// The durable selection becomes visible only after the pool has accepted the entry.
-pub fn install(loader: Loader, mut live: Map[Bytes, Live], owner: Bytes,
-    take design: entries.Design, key: Inline[u8, 32], identity: Inline[u8, 32], publish: scoped fn(
-    Bytes, take entries.Design) -> Reply waits) -> Reply waits {
-    let loaded = build.activate(loader, key, identity)
+pub fn install(c: Compiler, loader: Loader, mut live: Map[Bytes, Live], owner: Bytes,
+    take design: game.workshop.Design, candidate: compiler.ExportRef[botapi.abi.Entry],
+    publish: scoped fn(Bytes, take game.workshop.Design) -> game.workshop.Reply waits) ->
+    game.workshop.Reply waits {
+    let loaded = build.load(c, loader, candidate)
     let Ok(take entry) = take loaded else {
         return Refused("bots Loader refused the candidate")
     }
-    let chip = design.chip
     let reply = publish(owner, take design)
     if let Deployed(generation) = reply {
-        map.insert(mut live, clone(owner), Live(entry: take entry, generation, chip))
+        map.insert(mut live, clone(owner), Live(entry: take entry, generation))
     } else {
         // The Store might have committed before the writer connection closed.
         let _ = map.remove(mut live, owner)
@@ -59,7 +33,34 @@ pub fn install(loader: Loader, mut live: Map[Bytes, Live], owner: Bytes,
     take reply
 }
 
-fn workshop(take job: (Runtime, Receiver[Job])) waits {
+pub fn actuate(fit: Live, tick: game.workshop.Tick) -> game.workshop.Actuation {
+    let saved: Option[Bytes] = if fit.generation == tick.generation { clone(tick.memory) } else { None }
+    let mut memory: game.brains.Mem = Custom(fit.generation, take saved)
+    let out = game.brains.custom(fit.entry, mut memory, tick.pilot, tick.sense,
+        game.parts.chip_bytes(tick.chip))
+    let Custom(_, take encoded) = take memory else {
+        fail("custom ECU lost its memory")
+    }
+    game.workshop.Actuation(generation: fit.generation, cmd: out.cmd, memory: take encoded,
+        fault: out.fault, site: out.site)
+}
+
+fn run_tick(host: Runtime, mut live: Map[Bytes, Live], tick: game.workshop.Tick) ->
+    Result[Option[game.workshop.Actuation], String] waits {
+    if list.len(tick.owner) != 32 || tick.chip > 2 || tick.sense.radar_n > 8 ||
+        tick.sense.steps == 0 || tick.sense.steps > game.parts.chip_steps(tick.chip) {
+        return Error("invalid arena ECU input")
+    }
+    if let Some(fit) = map.get(live, tick.owner) {
+        return Ok(Some(actuate(fit, tick)))
+    }
+    let Some(take restored) = recover(host, tick.owner)? else { return Ok(None) }
+    let answer = actuate(restored, tick)
+    map.insert(mut live, clone(tick.owner), take restored)
+    Ok(Some(take answer))
+}
+
+fn workshop(take job: (Runtime, Receiver[game.workshop.Job])) waits {
     let (take host, take inbox) = take job
     let mut live: Map[Bytes, Live] = map.new()
     loop {
@@ -67,91 +68,28 @@ fn workshop(take job: (Runtime, Receiver[Job])) waits {
             return
         }
         match take request {
-            Fit(take owner, take design, key, identity, take reply) => {
-                let result = install(host.loader, mut live, owner, take design, key, identity,
-                    scoped fn(subject: Bytes, take selected: entries.Design) -> Reply waits {
+            Fit(take owner, take design, candidate, take reply) => {
+                let result = install(host.compiler, host.loader, mut live, owner, take design,
+                    candidate, scoped fn(subject: Bytes, take selected: game.workshop.Design) ->
+                    game.workshop.Reply waits {
                     commit(host, subject, take selected)
                 })
                 let _ = channel.try_send(reply, take result)
             },
-            Run(take owner, take tick, take reply) => {
-                if !map.contains(live, owner) {
-                    match restore(host, owner, tick.generation) {
-                        Ok(take fit) => map.insert(mut live, clone(owner), take fit),
-                        Error(take why) => {
-                            let _ = channel.try_send(reply, Error(take why));
-                            continue
-                        },
-                    }
-                }
-                let answer: Result[Actuation, String] = match map.get(live, owner) {
-                    Some(fit) if fit.generation == tick.generation => {
-                        let max_steps = game.parts.chip_steps(fit.chip)
-                        if tick.sense.steps == 0 || tick.sense.steps > max_steps {
-                            Error("invalid chip budget")
-                        } else {
-                            let mut memory: game.brains.Mem = Custom(clone(tick.memory))
-                            let Some(sense) = frame.sense(tick.sense) else {
-                                let _ = channel.try_send(reply, Error("invalid sensors"));
-                                continue
-                            }
-                            let out = game.brains.custom(fit.entry, mut memory, tick.pilot, sense,
-                                game.parts.chip_bytes(fit.chip))
-                            let Custom(take saved) = take memory else {
-                                fail("custom ECU lost its memory")
-                            }
-                            Ok(Actuation(cmd: frame.command(out.cmd), memory: take saved,
-                                fault: out.fault, site: out.site))
-                        }
-                    },
-                    _ => Error("generation unavailable"),
-                }
+            Run(take tick, take reply) => {
+                let answer = run_tick(host, mut live, tick)
                 let _ = channel.try_send(reply, take answer)
             },
         }
     }
 }
 
-pub fn execute(grant: Access, caller: runner.Caller, take tick: Tick) -> Result[Result[Actuation,
-    String], Capacity] waits {
-    if caller.issuer != directory.arenas.PLAYER {
-        return Ok(Error("player required"))
-    }
-    let (to, from): (Sender[Result[Actuation, String]], Receiver[Result[Actuation, String]]) =
-        channel.new(1u64)
-    if let Error(_) = channel.try_send(grant.jobs, Run(clone(caller.subject), take tick, take to)) {
-        return Ok(Error("workshop busy"))
-    }
-    Ok(match channel.receive(from) {
-        Ok(take r) => take r,
-        Error(_) => Error("workshop stopped")
-    })
-}
-
-pub type Operation: codec + send = Check | Drill(String) | Spar(String) | Deploy
-
-pub type Submission: codec + send {
-    operation: Operation,
-    blueprint: String,
-    source: String
-}
-
-pub type Diagnostic: codec + send {
-    file: String,
-    line: u64,
-    column: u64,
-    message: String
-}
-
-pub type Reply: codec + send = Checked | Deployed(u64) | Drills(List[game.lab.Drill]) | Fight(
-    game.lab.Fight) | Diagnostics(List[Diagnostic]) | Refused(String)
-
-pub fn compile_error(take problem: compiler.CompileError) -> Reply {
+pub fn compile_error(take problem: compiler.CompileError) -> game.workshop.Reply {
     match take problem {
         Diagnostics(take rows) => {
-            let mut found: List[Diagnostic] = list.new()
+            let mut found: List[game.workshop.Diagnostic] = list.new()
             for row in rows {
-                list.push(mut found, Diagnostic(file: string.from(row.file), line: row.line,
+                list.push(mut found, game.workshop.Diagnostic(file: string.from(row.file), line: row.line,
                     column: row.column, message: string.from(row.message)))
             }
             Diagnostics(take found)
@@ -165,47 +103,59 @@ pub fn compile_error(take problem: compiler.CompileError) -> Reply {
     }
 }
 
-pub fn address() -> Addr {
-    Addr(ip: V4(0x7f000001u32), port: 8106u16)
-}
-
 fn connect_writer(a: Runtime) -> Result[runner.client.Client, runner.client.CallError] waits {
-    runner.client.client_at(a.net, a.clock, a.random, a.keys, std.wsock.defaults(), address(),
+    runner.client.client_at(a.net, a.clock, a.random, a.keys, std.wsock.defaults(), game.workshop.address(),
         b"localhost", Some(clone(a.writer)), None, 5000u64)
 }
 
-fn restore(a: Runtime, owner: Bytes, generation: u64) -> Result[Live, String] waits {
+fn recover(a: Runtime, owner: Bytes) -> Result[Option[Live], String] waits {
     let mut client = connect_writer(a) ?=> |_| "workshop writer unavailable"
+    let result = runner.client.call(mut client, runner.client.unrecovered_entry(code.describe(
+        entries.selection)), clone(owner), 5000u32)
+    let answer: Result[Option[Live], String] = match take result {
+        Ok(runner.client.Replied(answer: Returned(Ok(Some(ready))), ..)) =>
+            match restore(a, mut client, owner, ready) {
+                Ok(take fit) => Ok(Some(take fit)),
+                Error(take why) => Error(take why)
+            },
+        Ok(runner.client.Replied(answer: Returned(Ok(None)), ..)) => Ok(None),
+        _ => Error("workshop selection unavailable"),
+    }
+    runner.client.close(take client)
+    take answer
+}
+
+fn restore(a: Runtime, mut client: runner.client.Client, owner: Bytes, ready: entries.Ready) ->
+    Result[Live, String] waits {
+    let generation = ready.generation
     let mut bytes_in: Bytes = list.new()
-    let last = loop {
+    loop {
         let page = entries.Page(owner: clone(owner), generation, offset: list.len(bytes_in))
         let result = runner.client.call(mut client, runner.client.unrecovered_entry(code.describe(
             entries.read_source)), take page, 5000u32)
         let Ok(runner.client.Replied(answer: Returned(Ok(Some(take part))), ..)) =
             take result else {
-            runner.client.close(take client)
             return Error("generation unavailable")
         }
         list.append(mut bytes_in, part.bytes_in)
         if part.end {
-            break take part
+            break
         }
     }
-    runner.client.close(take client)
     let source = string.from_utf8(take bytes_in) ?=> |_| "invalid stored source"
     let assets = std.dir.narrow(a.assets, "workshop/closure") ?=> |_| "missing ECU closure"
     let plan = build.closure(assets) ?=> |_| "unreadable ECU closure"
-    let compiled = build.check(a.compiler, plan, source) ?=> |_| "cannot restore published ECU"
+    let compiled = build.assess(a.compiler, plan, source) ?=> |_| "cannot restore published ECU"
     let revision = build.revision(compiled)
-    if revision.digest != last.revision.digest || revision.key != last.revision.key ||
-        revision.entry != last.revision.entry {
+    if revision.digest != ready.revision.digest || revision.key != ready.revision.key ||
+        revision.entry != ready.revision.entry {
         return Error("published ECU revision mismatch")
     }
-    let entry = build.load(a.loader, compiled) ?=> |_| "bots Loader refused the published ECU"
-    Ok(Live(entry: take entry, generation, chip: last.chip))
+    let entry = build.load(a.compiler, a.loader, compiled) ?=> |_| "bots Loader refused the published ECU"
+    Ok(Live(entry: take entry, generation))
 }
 
-fn commit(a: Runtime, owner: Bytes, take design: entries.Design) -> Reply waits {
+fn commit(a: Runtime, owner: Bytes, take design: game.workshop.Design) -> game.workshop.Reply waits {
     let Ok(take connected) = connect_writer(a) else {
         return Refused("workshop writer unavailable")
     }
@@ -219,7 +169,7 @@ fn commit(a: Runtime, owner: Bytes, take design: entries.Design) -> Reply waits 
     }
 }
 
-pub fn submit(a: Access, player: runner.Caller, take request: Submission) -> Result[Reply,
+pub fn submit(a: game.workshop.Access, player: runner.Caller, take request: game.workshop.Submission) -> Result[game.workshop.Reply,
     Capacity] waits {
     if player.issuer != directory.arenas.PLAYER {
         return Ok(Refused("player required"))
@@ -250,11 +200,11 @@ pub fn submit(a: Access, player: runner.Caller, take request: Submission) -> Res
     }
     if let Deploy = request.operation {
         let revision = build.revision(compiled)
-        let publication = entries.Design(chip: design.chip, revision, blueprint: string.from(
+        let publication = game.workshop.Design(revision, blueprint: string.from(
             request.blueprint), source: string.from(request.source))
-        let (to, from): (Sender[Reply], Receiver[Reply]) = channel.new(1u64)
+        let (to, from): (Sender[game.workshop.Reply], Receiver[game.workshop.Reply]) = channel.new(1u64)
         if let Error(_) = channel.try_send(a.jobs, Fit(clone(player.subject), take publication,
-            compiled.key, compiled.entry, take to)) {
+            compiled, take to)) {
             return Ok(Refused("workshop busy"))
         }
         return Ok(match channel.receive(from) {
@@ -262,7 +212,7 @@ pub fn submit(a: Access, player: runner.Caller, take request: Submission) -> Res
             Error(_) => Refused("workshop stopped")
         })
     }
-    let Ok(take entry) = build.load(a.loader, compiled) else {
+    let Ok(take entry) = build.load(a.compiler, a.loader, compiled) else {
         return Ok(Refused("bots Loader refused the candidate"))
     }
     let Ok(bots) = std.dir.narrow(a.assets, "bots") else {
@@ -285,32 +235,40 @@ pub fn submit(a: Access, player: runner.Caller, take request: Submission) -> Res
     }
 }
 
-pub fn register(mut r: runner.Registry[Access, entries.Tables]) -> Result[(),
+pub fn register(mut r: runner.Registry[game.workshop.Access, entries.Tables]) -> Result[(),
     runner.RegisterError] {
-    runner.granted(mut r, code.describe(execute), 2097152u64, runner.DEFAULT_STEPS)?
+    runner.granted(mut r, code.describe(game.workshop.execute), 4194304u64, runner.DEFAULT_STEPS)?
     runner.granted(mut r, code.describe(submit), 6291456u64, 4000000000u64)?
     runner.transact_recovered(mut r, code.describe(entries.publish), 2097152u64,
         runner.DEFAULT_STEPS)?
     runner.transact_unrecovered(mut r, code.describe(entries.read_source), 2097152u64,
         runner.DEFAULT_STEPS)?
     runner.transact_unrecovered(mut r, code.describe(entries.readiness), 2097152u64,
+        runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(entries.selection), 2097152u64,
         runner.DEFAULT_STEPS)
 }
 
-fn mint(a: Access, _tables: entries.Tables, _arg: ()) -> Result[Access, Capacity] {
-    Ok(Access(jobs: channel.sender(a.jobs), writer: clone(a.writer), compiler: a.compiler,
+fn mint(a: game.workshop.Access, _tables: entries.Tables, _arg: ()) -> Result[game.workshop.Access, Capacity] {
+    Ok(game.workshop.Access(jobs: channel.sender(a.jobs), writer: clone(a.writer), compiler: a.compiler,
         loader: a.loader, assets: a.assets))
 }
 
-fn bind(a: Access, token: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
+fn bind(a: game.workshop.Access, token: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
     if std.hmac.equal(token, a.writer) {
         return Ok(runner.BoundCaller(caller: store.Caller(issuer: entries.WRITER,
             subject: b"workshop"), expires_at_ms: None))
     }
+    // This interface is never forwarded by the lobby. The private loopback
+    // listener grants the arena only the ECU entry.
+    if list.len(token) == 0 {
+        return Ok(runner.BoundCaller(caller: store.Caller(issuer: game.workshop.ARENA,
+            subject: b"arena"), expires_at_ms: None))
+    }
     directory.arenas.player(token)
 }
 
-pub fn replay() -> runner.ReplayEntry[Access, entries.Tables] {
+pub fn replay() -> runner.ReplayEntry[game.workshop.Access, entries.Tables] {
     runner.replay_entry(code.describe(register), code.describe(entries.schema), 4194304u64)
 }
 
@@ -325,19 +283,19 @@ pub fn main(data: Dir, assets: Dir, c: Compiler, bots: Loader, net: Net, clock: 
         let mut writer: Bytes = list.new()
         list.fill(mut writer, 32u64, 0u8)
         host.random(random, mut writer)
-        let (to, inbox): (Sender[Job], Receiver[Job]) = channel.new(32u64)
+        let (to, inbox): (Sender[game.workshop.Job], Receiver[game.workshop.Job]) = channel.new(32u64)
         let owner = task.spawn(tasks, bytes 33554432u64, (Runtime(compiler: c, loader: bots, assets,
             clock, random, net, keys: take keys, writer: clone(writer)), take inbox), workshop)
         let mut allowed = runner.triggers.empty_entries()
         result.unwrap(runner.triggers.allow(mut allowed, result.unwrap(runner.triggers.granted(
             code.describe(submit)))))
         result.unwrap(runner.triggers.allow(mut allowed, result.unwrap(runner.triggers.granted(
-            code.describe(execute)))))
-        let call = runner.CallMint(mint: runner.Mint(seed: Access(jobs: channel.sender(to),
+            code.describe(game.workshop.execute)))))
+        let call = runner.CallMint(mint: runner.Mint(seed: game.workshop.Access(jobs: channel.sender(to),
             writer: clone(writer), compiler: c, loader: bots, assets), mint: mint,
             mint_bytes: 65536u64, mint_steps: runner.DEFAULT_STEPS), entries: take allowed)
-        let grant = Access(jobs: take to, writer: take writer, compiler: c, loader: bots, assets)
-        let grants: runner.Grants[Access, entries.Tables, Access] = runner.Grants(attempt: None,
+        let grant = game.workshop.Access(jobs: take to, writer: take writer, compiler: c, loader: bots, assets)
+        let grants: runner.Grants[game.workshop.Access, entries.Tables, game.workshop.Access] = runner.Grants(attempt: None,
             call: Some(take call), claim: None, bind: Some(runner.Mint(seed: take grant, mint: mint,
             mint_bytes: 65536u64, mint_steps: runner.DEFAULT_STEPS)))
         let mut session = runner.wire_defaults(1048576u64)
@@ -349,7 +307,7 @@ pub fn main(data: Dir, assets: Dir, c: Compiler, bots: Loader, net: Net, clock: 
             selection: take selection, place: code.describe(register), n_place: 4194304u64,
             on_migrate: None, schema: code.describe(entries.schema), session: take session,
             max_sessions: 16u64, proxies: list.new(), publisher_bytes: Some(16777216u64),
-            listen: Tcp(address()), net, tasks, clock, random, stop: runner.Stop(lag_ms: 0,
+            listen: Tcp(game.workshop.address()), net, tasks, clock, random, stop: runner.Stop(lag_ms: 0,
             grace_ms: 1000), wire: Some(runner.wire(code.describe(bind), 65536u64,
             runner.DEFAULT_STEPS)), grants: Some(take grants), triggers: None, idle: None)
         let ended = runner.operate_report(take cfg, take stop, result.unwrap(runner.status_root()),

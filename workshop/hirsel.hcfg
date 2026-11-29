@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "local/workshop", version: "1.0.0", charge: ChargeV1,
-    sources: [("build.hirsel", "build"), ("frame.hirsel", "frame"), ("entries.hirsel", "entries"), ("main.hirsel", "main"), ("law.hirsel", "law")],
+    sources: [("build.hirsel", "build"), ("entries.hirsel", "entries"), ("main.hirsel", "main"), ("law.hirsel", "law")],
     dependencies: [
         ("game", Path(package: "local/arena", major: 1, path: "../arena", authority: [Net, Dir, Tasks, Random, Clock, Process, Stderr, Secret, Cred, Args])),
         ("std", Toolchain(package: "std", major: 1, authority: [])),

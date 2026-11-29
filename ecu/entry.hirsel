@@ -17,8 +17,15 @@ pub fn run(prior: Option[Bytes], input: botapi.abi.Input) -> (Option[Bytes], bot
         },
     }
     let (cmd, next) = brain.tick(input.pilot, input.sense, memory)
-    let mut encoded: Bytes = list.new()
-    if let Error(_) = std.codec.encode_bounded(codec, next, mut encoded, 4096u64) {
+    let limit = 4096u64
+    let Ok(size) = std.codec.encoded_len(codec, next) else {
+        return (clone(prior), TooLarge)
+    }
+    if size > limit {
+        return (clone(prior), TooLarge)
+    }
+    let mut encoded: Bytes = list.with_capacity(size)
+    if let Error(_) = std.codec.encode_bounded(codec, next, mut encoded, limit) {
         return (clone(prior), TooLarge)
     }
     (Some(take encoded), Advanced(cmd))

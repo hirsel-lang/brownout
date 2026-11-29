@@ -1,0 +1,80 @@
+// The workshop's arena entry travels only over its private loopback listener.
+pub const ARENA: u8 = 6u8
+
+pub fn address() -> Addr {
+    Addr(ip: V4(0x7f000001u32), port: 8106u16)
+}
+
+pub type Revision: codec + send {
+    key: Inline[u8, 32],
+    digest: Inline[u8, 32],
+    entry: Inline[u8, 32],
+}
+
+pub type Design: codec + send {
+    revision: Revision,
+    blueprint: String,
+    source: String,
+}
+
+pub type Operation: codec + send = Check | Drill(String) | Spar(String) | Deploy
+
+pub type Submission: codec + send {
+    operation: Operation,
+    blueprint: String,
+    source: String,
+}
+
+pub type Diagnostic: codec + send {
+    file: String,
+    line: u64,
+    column: u64,
+    message: String,
+}
+
+pub type Reply: codec + send = Checked | Deployed(u64) | Drills(List[lab.Drill]) | Fight(lab.Fight)
+    | Diagnostics(List[Diagnostic]) | Refused(String)
+
+pub type Tick: codec + send {
+    owner: Bytes,
+    chip: u8,
+    pilot: botapi.abi.Pilot,
+    sense: botapi.abi.Sense,
+    generation: u64,
+    memory: Option[Bytes],
+}
+
+pub type Actuation: codec + send {
+    generation: u64,
+    cmd: botapi.abi.Cmd,
+    memory: Option[Bytes],
+    fault: u8,
+    site: u64,
+}
+
+pub type Job: send = Fit(Bytes, Design, compiler.ExportRef[botapi.abi.Entry], Sender[Reply]) | Run(
+    Tick, Sender[Result[Option[Actuation], String]])
+
+pub type Access: send {
+    jobs: Sender[Job],
+    writer: Bytes,
+    compiler: Compiler,
+    loader: Loader,
+    assets: Dir,
+}
+
+pub fn execute(grant: Access, caller: runner.Caller, take tick: Tick) -> Result[Result[Option[
+    Actuation], String], Capacity] waits {
+    if caller.issuer != ARENA {
+        return Ok(Error("arena required"))
+    }
+    let (to, from): (Sender[Result[Option[Actuation], String]], Receiver[Result[Option[Actuation],
+        String]]) = channel.new(1u64)
+    if let Error(_) = channel.try_send(grant.jobs, Run(take tick, take to)) {
+        return Ok(Error("workshop busy"))
+    }
+    Ok(match channel.receive(from) {
+        Ok(take r) => take r,
+        Error(_) => Error("workshop stopped")
+    })
+}
