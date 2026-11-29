@@ -1,6 +1,6 @@
 // Plow drives twin rams on slots 0 and 1. Its EMP coil uses slot 2.
 
-pub type Memory { pulses: u64 }
+pub type Memory: codec + send { pulses: u64 }
 
 pub fn boot() -> Memory { Memory(pulses: 0) }
 

@@ -1,0 +1,168 @@
+const RESTART: u64 = 60u64
+
+fn clock_owner() -> store.Caller {
+    store.Caller(issuer: main.TICK_OWNER, subject: b"tick")
+}
+
+fn pilot() -> store.Caller {
+    store.Caller(issuer: directory.arenas.PLAYER, subject: b"sim-pilot")
+}
+
+fn committed[R](mut db: store.Db, take outcome: Result[store.Outcome[R, main.Error],
+    store.Error]) -> R waits {
+    let Ok(Committed(store.Done(value: take value, ticket, ..))) = take outcome else {
+        fail("arena transaction did not commit")
+    }
+    result.unwrap(store.durable(mut db, ticket))
+    take value
+}
+
+fn open_store(tasks: Tasks, dir: Dir, clock: Clock, random: Random) -> store.Db waits {
+    result.unwrap(store.open(tasks, dir, clock, random, store.writer_opening(Directory, 67108864u64,
+        store.default_settings())))
+}
+
+fn initialize(mut db: store.Db, t: main.Tables, config: checkpoint.Config) waits {
+    let args: (main.Tables, checkpoint.Config) = (clone(t), clone(config))
+    let done = store.run(mut db, None, args, fn(mut tx: store.Tx, env: (main.Tables,
+        checkpoint.Config)) -> Result[u64, main.Error] {
+        main.boot(mut tx, env.0, clock_owner(), clone(env.1))
+    })
+    if committed(mut db, take done) != 0 {
+        fail("arena did not start at tick zero")
+    }
+}
+
+fn seed_pad(mut db: store.Db, t: main.Tables, w: arena.World) waits {
+    let initial: (main.Tables, checkpoint.Image) = (clone(t), checkpoint.image(w))
+    let written = store.run(mut db, None, initial, fn(mut tx: store.Tx, state: (main.Tables,
+        checkpoint.Image)) -> Result[(), main.Error] {
+        store.put(mut tx, state.0 .state, 0u8, state.1) ?=> |_| Store
+        Ok(())
+    })
+    committed(mut db, take written)
+}
+
+fn submit(mut db: store.Db, t: main.Tables, id: u64, action: main.Action) waits {
+    let args: (main.Tables, u64, main.Action) = (clone(t), id, action)
+    let done = store.run(mut db, None, args, fn(mut tx: store.Tx, env: (main.Tables, u64,
+        main.Action)) -> Result[(), main.Error] {
+        main.input(mut tx, env.0, pilot(), main.Input(arena_id: env.1, action: env.2))
+    })
+    committed(mut db, take done)
+}
+
+fn advance_store(mut db: store.Db, t: main.Tables, tick: u64) waits {
+    let args: (main.Tables, u64) = (clone(t), tick)
+    let done = store.run(mut db, None, args, fn(mut tx: store.Tx, env: (main.Tables, u64)) ->
+        Result[u64, main.Error] {
+        main.advance(mut tx, env.0, clock_owner(), env.1)
+    })
+    if committed(mut db, take done) != tick {
+        fail("store advanced to a different tick")
+    }
+}
+
+fn encoded(state: checkpoint.Image) -> Bytes {
+    let codec: std.codec.Codec[checkpoint.Image] = std.codec.of()
+    let mut bytes_out: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, state, mut bytes_out))
+    take bytes_out
+}
+
+fn compare(db: store.Db, t: main.Tables, w: arena.World, label: String) waits {
+    let reader = result.unwrap(store.reader(db, store.READER_PIN_MIN))
+    let at = store.snapshot(db)
+    let saved = option.unwrap(result.unwrap(store.get(reader, at, t.state, 0u8)))
+    if encoded(saved) != encoded(checkpoint.image(w)) {
+        let mut why = string.from(label)
+        string.push(mut why,
+            " differs from the uninterrupted physics, ECU memory or score at tick ")
+        string.push_u64(mut why, w.tick)
+        fail(take why)
+    }
+    for retired in w.retired {
+        let report = option.unwrap(result.unwrap(store.get(reader, at, t.reports, retired.serial)))
+        if report.tick != w.tick || report.standing.score != retired.score ||
+            report.standing.pilot != retired.pilot {
+            fail("retired score or ownership diverged")
+        }
+    }
+    for b in w.bots {
+        if !b.live {
+            continue
+        }
+        let score = option.unwrap(result.unwrap(store.get(reader, at, t.reports, b.serial)))
+        if score.standing.score != b.score || score.standing.kills != b.kills ||
+            score.standing.faults != b.faults {
+            fail("score/fault row diverged")
+        }
+    }
+}
+
+@test
+fn seeded_store_restart(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks) -> Result[(),
+    ()] waits {
+    let (take simulation, _) = std.sim.world.new(7002u64, 0u64, 0u64)
+    let mut sim = take simulation
+    let seed = std.sim.world.choose(mut sim, 1000000u64)
+    let mut a_dir = string.with_capacity(32u64)
+    let mut b_dir = string.with_capacity(32u64)
+    let dir_a = result.unwrap(std.dir.create_temp(scratch, mut a_dir))
+    let dir_b = result.unwrap(std.dir.create_temp(scratch, mut b_dir))
+    let mut a = open_store(tasks, dir_a, clock, provide.random(1u64))
+    let mut b = open_store(tasks, dir_b, clock, provide.random(2u64))
+    let mut ta = result.unwrap(store.bind_declaration(mut a, Migrate, main.schema))
+    let tb = result.unwrap(store.bind_declaration(mut b, Migrate, main.schema))
+    let catalog = result.unwrap(roster.load(bots))
+    let mut config = checkpoint.Config(id: 1u64, seed, revision: checkpoint.revision(catalog),
+        floor: 2u64, hazards: true, roster: take catalog)
+    let mut oracle = checkpoint.initial(config)
+    // A stationary pilot holds the scoring pad and runs its ECU before restart.
+    let pad = option.unwrap(arena.spawn_at(mut oracle, roster.PLOW, 0.0, 0.0, 0.0, 99u32))
+    arena.steer(mut oracle, pad, 99u32, 0.0, 0.0, false, true)
+    initialize(mut a, ta, config)
+    seed_pad(mut a, ta, oracle)
+    config.id = 2u64
+    initialize(mut b, tb, config)
+    seed_pad(mut b, tb, oracle)
+    for tick in 1u64 .. RESTART + 7u64 {
+        if tick == RESTART + 1 {
+            if oracle.bots[pad].score == 0 {
+                fail("fixture has no earned score at restart")
+            }
+            if let Plow(memory) = oracle.mems[pad] {
+                if memory.pulses == 0 {
+                    fail("fixture has no ECU memory at restart")
+                }
+            } else {
+                fail("fixture lost the pad pilot")
+            }
+            result.unwrap(store.close(take a))
+            a = open_store(tasks, dir_a, clock, provide.random(3u64))
+            ta = result.unwrap(store.bind_declaration(mut a, Open, main.schema))
+        }
+        let axis: i8 = int.narrow(std.sim.world.choose(mut sim, 127u64))
+        let action: main.Action = if tick == 1 {
+            Spawn(5u16)
+        } else if tick == RESTART + 1 {
+            Spawn(2u16)
+        } else {
+            Steer(100i8, axis, false, true)
+        }
+        submit(mut a, ta, 1u64, action)
+        submit(mut b, tb, 2u64, action)
+        let mut items: List[main.Ordered] = list.new()
+        list.push(mut items, main.Ordered(pilot: 1u32, action))
+        main.step(mut oracle, items)
+        advance_store(mut b, tb, tick)
+        compare(b, tb, oracle, "second arena")
+        advance_store(mut a, ta, tick)
+        compare(a, ta, oracle, "restarted arena")
+    }
+    result.unwrap(store.close(take a))
+    result.unwrap(store.close(take b))
+    result.unwrap(std.dir.remove_all(scratch, a_dir))
+    result.unwrap(std.dir.remove_all(scratch, b_dir))
+    Ok(())
+}

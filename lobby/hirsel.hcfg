@@ -1,0 +1,18 @@
+pkg_v1.Package(
+    name: "local/lobby", version: "1.0.0", charge: ChargeV1,
+    sources: [
+        ("main.hirsel", "main"),
+    ],
+    dependencies: [
+        ("directory", Path(package: "local/directory", major: 1, path: "../directory", authority: [Clock, Dir, Tasks, Random])),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
+    ],
+    build: Some(Build(root_limit: Some(536870912))),
+    place: Some(Place(n_place: Some(4194304))),
+    program: Some(Program(exports: Some([("replay", Export(role: Replay, function: "replay"))]),
+        grants: Some([Dir("data/lobby"), Dir("."), Clock, Random, Tasks, Process, Stderr,
+            Net(Listen(cidr: "0.0.0.0/0", first_port: 8080, last_port: 8080)),
+        ]))),
+)

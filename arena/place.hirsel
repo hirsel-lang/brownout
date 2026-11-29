@@ -1,0 +1,74 @@
+pub fn main(data: Dir, assets: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks,
+    args: Args, process: Process, errors: Stderr) -> Result[(), Exit] waits {
+    runner.main(args, process, errors, tasks, clock, code.describe(register), code.describe(schema),
+        scoped fn(take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {
+        let raw = std.file.read_bounded(assets, "arena.hcfg", 4096u64) ?=> |_| Usage(Exit(
+            status: 2u8))
+        let witness: std.data.Witness[directory.arenas.Setup] = std.data.witness("arena")
+        let setup = std.data.decode(witness, raw, std.data.Limits(input_bytes: 4096, depth: 8,
+            nodes: 32, collection: 16, decoded_bytes: 4096, comparison_bytes: 4096,
+            diagnostics: 4)) ?=> |_| Usage(Exit(status: 2u8))
+        if setup.id < 1 || setup.id > 9 || setup.floor > arena.MAX_FLOOR {
+            return Error(Usage(Exit(status: 2u8)))
+        }
+        let bots = std.dir.narrow(assets, "bots") ?=> |_| Usage(Exit(status: 2u8))
+        let designs = roster.load(bots) ?=> |_| Usage(Exit(status: 2u8))
+        let mut key: Bytes = list.new()
+        list.fill(mut key, 32u64, 0u8)
+        host.random(random, mut key)
+        let access = session.Access(setup: clone(setup), owner_key: clone(key), clock, random, net)
+        let grants: runner.Grants[session.Access, Tables, session.Access] = runner.Grants(
+            attempt: None, call: None, claim: None, bind: Some(runner.Mint(seed: take access,
+            mint: session.mint, mint_bytes: 65536u64, mint_steps: runner.DEFAULT_STEPS)))
+        let mut wire = runner.wire_defaults(1048576u64)
+        wire.n_pool = 67108864u64
+        wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 18u64, 1u64, 1u32,
+            0u64))
+        // The tick owner shares the root with Runner and the Disk writer.
+        let mut sizes = store.default_settings()
+        sizes.limits = Some(store.StoreLimits(frame: 4194304u64, value: 2097152u64, meta: 65536u64))
+        sizes.resident_limit = Some(100663296u64)
+        let cfg = runner.PlaceConfig(backing: Disk(data), sizes: take sizes,
+            selection: runner.launch_selection(args) ?=> Usage, place: code.describe(register),
+            n_place: PLACE_BYTES, on_migrate: None, schema: code.describe(schema),
+            session: take wire, max_sessions: 18u64, proxies: list.new(), publisher_bytes: Some(
+            33554432u64), listen: Tcp(Addr(ip: V4(0u32), port: directory.arenas.arena_port(
+            setup.id))), net, tasks, clock, random, stop: runner.Stop(lag_ms: 0, grace_ms: 1000),
+            wire: Some(runner.wire(code.describe(session.bind), 1048576u64, runner.DEFAULT_STEPS)),
+            grants: Some(take grants), triggers: None, idle: None)
+        let status = result.unwrap(runner.status_root())
+        let work = session.Driver(status: latest.handle(status), access: session.Access(
+            setup: clone(setup), owner_key: take key, clock, random, net), tasks,
+            config: checkpoint.Config(id: setup.id, seed: setup.seed, revision: checkpoint.revision(
+            designs), floor: setup.floor, hazards: setup.hazards, roster: take designs))
+        let (halt, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
+        let (requested, seen): (Sender[()], Receiver[()]) = channel.new(1u64)
+        let forward = task.spawn(tasks, bytes 4096u64, (take stop, channel.sender(halt),
+            take requested), forward_stop)
+        let owner = task.spawn(tasks, bytes 16777216u64, (take work, take halt),
+            drive_until_stopped)
+        let served = runner.operate_report(take cfg, take stopping, take status, None, errors)
+        let owner_result = task.cancel_join(take owner)
+        let _ = task.cancel_join(take forward)
+        if let Ok(false) = owner_result {
+            if let Error(_) = channel.try_receive(seen) {
+                return Error(Start(Missing("arena tick owner stopped")))
+            }
+        }
+        Ok(served ?=> Start)
+    })
+}
+
+fn forward_stop(take signal: (Receiver[()], Sender[()], Sender[()])) waits {
+    let (take stop, take halt, take requested) = take signal
+    let _ = channel.receive(stop)
+    let _ = channel.try_send(requested, ())
+    let _ = channel.try_send(halt, ())
+}
+
+fn drive_until_stopped(take work: (session.Driver, Sender[()])) -> bool waits {
+    let (take job, take halt) = take work
+    let result = session.drive(take job)
+    let _ = channel.try_send(halt, ())
+    result
+}

@@ -3,7 +3,7 @@
 // off while the drum is slow, and charges once it sings. The spinning drum is a
 // gyroscope: turn too hard and the bot lifts a wheel.
 
-pub type Memory { target_bearing: f64 }
+pub type Memory: codec + send { target_bearing: f64 }
 
 pub fn boot() -> Memory { Memory(target_bearing: 0.0) }
 

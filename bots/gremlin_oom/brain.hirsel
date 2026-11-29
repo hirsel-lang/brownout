@@ -2,7 +2,7 @@
 // static profile would turn this bot away at the door for touching `list`; it is
 // linked here to prove the runtime fence holds without that check.
 
-pub type Memory { n: u64 }
+pub type Memory: codec + send { n: u64 }
 
 pub fn boot() -> Memory { Memory(n: 0) }
 

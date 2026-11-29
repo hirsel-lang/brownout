@@ -2,7 +2,7 @@
 // other way. No radar, so it only sees the nearest bot inside 15 m. It walks in
 // while the bar is fast and backs away to spin up after every hit.
 
-pub type Memory { retreat: u64 }
+pub type Memory: codec + send { retreat: u64 }
 
 pub fn boot() -> Memory { Memory(retreat: 0) }
 

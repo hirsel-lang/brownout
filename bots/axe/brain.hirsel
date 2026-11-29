@@ -1,6 +1,6 @@
 // The axe chases the nearest opponent and swings once its nose is aligned.
 
-pub type Memory { inverted: u64 }
+pub type Memory: codec + send { inverted: u64 }
 
 pub fn boot() -> Memory { Memory(inverted: 0) }
 

@@ -1,0 +1,319 @@
+// The grid and contact lists are rebuilt by the next physics step. Keep the
+// slot numbers of used bodies, including retired bodies with a final score.
+pub type Body: codec + send {
+    slot: u64,
+    bot: SavedBot,
+    memory: brains.Mem,
+}
+
+pub type Image: codec + send {
+    tick: u64,
+    rng: (u64, u64),
+    bodies: List[Body],
+    debris: List[(u64, arena.Debris)],
+    debris_at: u64,
+    floor: u64,
+    next_serial: u32,
+    moat_r: f64,
+    faults: u64,
+    glitches: u64,
+    kills: u64,
+    brain_runs: u64,
+    hottest: u16,
+}
+
+pub type Config: codec + send {
+    id: u64,
+    seed: u64,
+    revision: Bytes,
+    floor: u64,
+    hazards: bool,
+    roster: roster.Roster,
+}
+
+pub fn revision(catalog: roster.Roster) -> Bytes {
+    let mut bytes_out: Bytes = list.new()
+    let code_id = code.describe(brains.run)
+    for b in option.unwrap(code.revision(code_id)) {
+        list.push(mut bytes_out, b)
+    }
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[roster.Roster]), catalog,
+        mut bytes_out))
+    let mut hash: Bytes = list.new()
+    for b in std.sha256.hash(bytes_out) {
+        list.push(mut hash, b)
+    }
+    take hash
+}
+
+pub fn fresh(config: Config) -> arena.World {
+    let mut w = arena.new(clone(config.roster.designs), clone(config.roster.brain_of), config.seed)
+    w.hazards_on = config.hazards
+    for i in 0u64 .. roster.PREMADES {
+        list.push(mut w.roster, int.narrow(i))
+    }
+    take w
+}
+
+pub fn initial(config: Config) -> arena.World {
+    let mut w = fresh(config)
+    let _ = arena.set_floor(mut w, config.floor)
+    take w
+}
+
+pub fn image(w: arena.World) -> Image {
+    let mut bodies: List[Body] = list.new()
+    for i in 0u64 .. list.len(w.bots) {
+        if w.bots[i].serial != 0 || w.bots[i].live {
+            list.push(mut bodies, Body(slot: i, bot: save_bot(w.bots[i]), memory: clone(w.mems[i])))
+        }
+    }
+    let mut debris: List[(u64, arena.Debris)] = list.new()
+    for i in 0u64 .. list.len(w.debris) {
+        if w.debris[i].live {
+            list.push(mut debris, (i, w.debris[i]))
+        }
+    }
+    Image(tick: w.tick, rng: std.rand.state(w.rng), bodies: take bodies, debris: take debris,
+        debris_at: w.debris_at, floor: w.floor, next_serial: w.next_serial, moat_r: w.moat_r,
+        faults: w.faults, glitches: w.glitches, kills: w.kills, brain_runs: w.brain_runs,
+        hottest: w.hottest)
+}
+
+pub fn resume(config: Config, saved: Image) -> arena.World {
+    let mut w = fresh(config)
+    w.tick = saved.tick
+    w.rng = std.rand.new(saved.rng.0, saved.rng.1)
+    for body in saved.bodies {
+        restore_bot(mut w.bots[body.slot], body.bot)
+        w.mems[body.slot] = clone(body.memory)
+    }
+    for (slot, piece) in saved.debris {
+        w.debris[slot] = piece
+    }
+    w.debris_at = saved.debris_at
+    w.floor = saved.floor
+    w.next_serial = saved.next_serial
+    w.moat_r = saved.moat_r
+    w.faults = saved.faults
+    w.glitches = saved.glitches
+    w.kills = saved.kills
+    w.brain_runs = saved.brain_runs
+    w.hottest = saved.hottest
+    take w
+}
+
+// The Store codec represents fixed-size ECU and collision arrays as ordered lists.
+pub type SavedBot: codec + send {
+    live: bool,
+    serial: u32,
+    design: u16,
+    brain: u8,
+    chip: u8,
+    client: u32,
+    auto: bool,
+    p: vec.V3,
+    q: vec.Quat,
+    v: vec.V3,
+    w: vec.V3,
+    m: vec.M3,
+    mass: f64,
+    inv_mass: f64,
+    inv_i: vec.V3,
+    com: vec.V3,
+    radius: f64,
+    attack_radius: f64,
+    prox: List[parts.Proxy],
+    nprox: u64,
+    wheels: List[parts.Wheel],
+    nwheels: u64,
+    spring: f64,
+    damp: f64,
+    share: f64,
+    mask: u32,
+    hp: List[f64],
+    dirty: bool,
+    devs: List[arena.Dev],
+    ndev: u64,
+    radar: bool,
+    left: f64,
+    right: f64,
+    fire: List[bool],
+    spin: List[f64],
+    pilot: botapi.abi.Pilot,
+    stall: u32,
+    emp: u32,
+    zap: u32,
+    steps: u64,
+    fault: u8,
+    fault_site: u64,
+    fault_tick: u64,
+    faults: u32,
+    wheels_down: u32,
+    scraping: bool,
+    on_pad: bool,
+    turtle: u32,
+    hit_by: u16,
+    hit_tick: u64,
+    touch: u16,
+    stuck_with: u16,
+    stuck: u32,
+    score: u32,
+    kills: u32,
+    heat: f64,
+    born: u64,
+}
+
+fn save_bot(b: arena.Bot) -> SavedBot {
+    let mut prox: List[parts.Proxy] = list.with_capacity(8)
+    for v in b.prox {
+        list.push(mut prox, v)
+    }
+    let mut wheels: List[parts.Wheel] = list.with_capacity(6)
+    for v in b.wheels {
+        list.push(mut wheels, v)
+    }
+    let mut hp: List[f64] = list.with_capacity(24)
+    for v in b.hp {
+        list.push(mut hp, v)
+    }
+    let mut devs: List[arena.Dev] = list.with_capacity(8)
+    for v in b.devs {
+        list.push(mut devs, v)
+    }
+    let mut fire: List[bool] = list.new()
+    let mut spin: List[f64] = list.new()
+    for i in 0u64 .. 8 {
+        list.push(mut fire, b.cmd.fire[i]);
+        list.push(mut spin, b.cmd.spin[i])
+    }
+    SavedBot(
+        live: b.live,
+        serial: b.serial,
+        design: b.design,
+        brain: b.brain,
+        chip: b.chip,
+        client: b.client,
+        auto: b.auto,
+        p: b.p,
+        q: b.q,
+        v: b.v,
+        w: b.w,
+        m: b.m,
+        mass: b.mass,
+        inv_mass: b.inv_mass,
+        inv_i: b.inv_i,
+        com: b.com,
+        radius: b.radius,
+        attack_radius: b.attack_radius,
+        prox: take prox,
+        nprox: b.nprox,
+        wheels: take wheels,
+        nwheels: b.nwheels,
+        spring: b.spring,
+        damp: b.damp,
+        share: b.share,
+        mask: b.mask,
+        hp: take hp,
+        dirty: b.dirty,
+        devs: take devs,
+        ndev: b.ndev,
+        radar: b.radar,
+        left: b.cmd.left,
+        right: b.cmd.right,
+        fire: take fire,
+        spin: take spin,
+        pilot: b.pilot,
+        stall: b.stall,
+        emp: b.emp,
+        zap: b.zap,
+        steps: b.steps,
+        fault: b.fault,
+        fault_site: b.fault_site,
+        fault_tick: b.fault_tick,
+        faults: b.faults,
+        wheels_down: b.wheels_down,
+        scraping: b.scraping,
+        on_pad: b.on_pad,
+        turtle: b.turtle,
+        hit_by: b.hit_by,
+        hit_tick: b.hit_tick,
+        touch: b.touch,
+        stuck_with: b.stuck_with,
+        stuck: b.stuck,
+        score: b.score,
+        kills: b.kills,
+        heat: b.heat,
+        born: b.born,
+    )
+}
+
+fn restore_bot(mut b: arena.Bot, saved: SavedBot) {
+    b.live = saved.live
+    b.serial = saved.serial
+    b.design = saved.design
+    b.brain = saved.brain
+    b.chip = saved.chip
+    b.client = saved.client
+    b.auto = saved.auto
+    b.p = saved.p
+    b.q = saved.q
+    b.v = saved.v
+    b.w = saved.w
+    b.m = saved.m
+    b.mass = saved.mass
+    b.inv_mass = saved.inv_mass
+    b.inv_i = saved.inv_i
+    b.com = saved.com
+    b.radius = saved.radius
+    b.attack_radius = saved.attack_radius
+    for i in 0u64 .. 8 {
+        b.prox[i] = saved.prox[i]
+    }
+    b.nprox = saved.nprox
+    for i in 0u64 .. 6 {
+        b.wheels[i] = saved.wheels[i]
+    }
+    b.nwheels = saved.nwheels
+    b.spring = saved.spring
+    b.damp = saved.damp
+    b.share = saved.share
+    b.mask = saved.mask
+    for i in 0u64 .. 24 {
+        b.hp[i] = saved.hp[i]
+    }
+    b.dirty = saved.dirty
+    for i in 0u64 .. 8 {
+        b.devs[i] = saved.devs[i]
+    }
+    b.ndev = saved.ndev
+    b.radar = saved.radar
+    b.cmd.left = saved.left
+    b.cmd.right = saved.right
+    for i in 0u64 .. 8 {
+        b.cmd.fire[i] = saved.fire[i];
+        b.cmd.spin[i] = saved.spin[i]
+    }
+    b.pilot = saved.pilot
+    b.stall = saved.stall
+    b.emp = saved.emp
+    b.zap = saved.zap
+    b.steps = saved.steps
+    b.fault = saved.fault
+    b.fault_site = saved.fault_site
+    b.fault_tick = saved.fault_tick
+    b.faults = saved.faults
+    b.wheels_down = saved.wheels_down
+    b.scraping = saved.scraping
+    b.on_pad = saved.on_pad
+    b.turtle = saved.turtle
+    b.hit_by = saved.hit_by
+    b.hit_tick = saved.hit_tick
+    b.touch = saved.touch
+    b.stuck_with = saved.stuck_with
+    b.stuck = saved.stuck
+    b.score = saved.score
+    b.kills = saved.kills
+    b.heat = saved.heat
+    b.born = saved.born
+}

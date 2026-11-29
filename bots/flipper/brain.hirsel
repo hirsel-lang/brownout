@@ -2,7 +2,7 @@
 // (slot 0). The same arm rights the bot: upside down, the arm fires into the
 // floor and the reaction throws it back onto its wheels.
 
-pub type Memory { inverted: u64 }
+pub type Memory: codec + send { inverted: u64 }
 
 pub fn boot() -> Memory { Memory(inverted: 0) }
 

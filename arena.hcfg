@@ -1,0 +1,1 @@
+arena.Setup(id: 1, seed: 7002, floor: 6, hazards: true)

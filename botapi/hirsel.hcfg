@@ -1,0 +1,5 @@
+pkg_v1.Package(
+    name: "local/botapi", version: "1.0.0", charge: ChargeV1,
+    sources: [("abi.hirsel", "abi")],
+    dependencies: [],
+)

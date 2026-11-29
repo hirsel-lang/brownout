@@ -1,0 +1,218 @@
+pub const TICK_OWNER: u8 = 4u8
+
+pub const ADMIN: u8 = 3u8
+
+pub const TICK_NS: u64 = 16666667u64
+
+pub const PLACE_BYTES: u64 = 4194304u64
+
+pub type Action: codec + send = Spawn(u16) | Steer(i8, i8, bool, bool) | Auto(bool) | Withdraw
+    | Floor(u16)
+
+pub type Input: codec + send {
+    arena_id: u64,
+    action: Action
+}
+
+pub type Ordered: codec + send {
+    pilot: u32,
+    action: Action
+}
+
+pub type Queue: codec + send {
+    next_pilot: u32,
+    items: List[Ordered]
+}
+
+pub type Report: codec + send {
+    tick: u64,
+    standing: arena.Standing
+}
+
+pub type Tables: shareable + send {
+    config: store.Table[u8, checkpoint.Config],
+    state: store.Table[u8, checkpoint.Image],
+    pilots: store.Table[Bytes, u32],
+    pending: store.Table[u8, Queue],
+    reports: store.Table[u32, Report],
+}
+
+pub type Error: codec + send = Forbidden | WrongArena | Invalid | Busy | Closed | Store
+
+fn singleton[V: codec](mut d: store.Declare, name: String, codec: std.codec.Codec[V]) -> Result[
+    store.Table[u8, V], store.Error] {
+    let tab = store.declare_table(mut d, name, std.codec.key_u8(), codec)?
+    store.finish(mut d, take tab)
+}
+
+pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let config: store.Table[u8, checkpoint.Config] = singleton(mut d, "config", std.codec.of())?
+    let state: store.Table[u8, checkpoint.Image] = singleton(mut d, "checkpoint", std.codec.of())?
+    let pending: store.Table[u8, Queue] = singleton(mut d, "ordered_inputs", std.codec.of())?
+    let pilots = store.declare_table(mut d, "ownership", std.codec.key_bytes(), std.codec.of_u32())?
+    let reports = store.declare_table(mut d, "scores_faults", std.codec.key_u32(),
+        (std.codec.of() : std.codec.Codec[Report]))?
+    Ok(Tables(config: take config, state: take state, pilots: store.finish(mut d, take pilots)?,
+        pending: take pending, reports: store.finish(mut d, take reports)?))
+}
+
+pub fn boot(mut tx: store.Tx, t: Tables, caller: runner.Caller, take config: checkpoint.Config) ->
+    Result[u64, Error] {
+    if caller.issuer != TICK_OWNER {
+        return Error(Forbidden)
+    }
+    if let Some(prior) = store.fetch(tx, t.config, 0u8) ?=> |_| Store {
+        if prior.id != config.id || prior.seed != config.seed || prior.floor != config.floor ||
+            prior.hazards != config.hazards || prior.revision != config.revision {
+            return Error(WrongArena)
+        }
+        let Some(saved) = store.fetch(tx, t.state, 0u8) ?=> |_| Store else {
+            return Error(Store)
+        }
+        return Ok(saved.tick)
+    }
+    if config.id == 0 || config.floor > arena.MAX_FLOOR || list.len(config.roster.designs) !=
+        roster.COUNT {
+        return Error(Invalid)
+    }
+    let w = checkpoint.initial(config)
+    store.put(mut tx, t.config, 0u8, config) ?=> |_| Store
+    store.put(mut tx, t.state, 0u8, checkpoint.image(w)) ?=> |_| Store
+    store.put(mut tx, t.pending, 0u8, Queue(next_pilot: 1u32, items: list.new())) ?=> |_| Store
+    Ok(0u64)
+}
+
+pub fn input(mut tx: store.Tx, t: Tables, caller: runner.Caller, take command: Input) -> Result[(),
+    Error] {
+    if caller.issuer != directory.arenas.PLAYER && caller.issuer != ADMIN {
+        return Error(Forbidden)
+    }
+    let Some(config) = store.fetch(tx, t.config, 0u8) ?=> |_| Store else {
+        return Error(Closed)
+    }
+    if command.arena_id != config.id {
+        return Error(WrongArena)
+    }
+    match command.action {
+        Spawn(design) if (int.widen(design) : u64) >= roster.PREMADES => return Error(Invalid),
+        Floor(n) => {
+            if caller.issuer != ADMIN {
+                return Error(Forbidden)
+            }
+            if (int.widen(n) : u64) > config.floor {
+                return Error(Invalid)
+            }
+        },
+        _ => (),
+    }
+    let Some(take saved) = store.fetch(tx, t.pending, 0u8) ?=> |_| Store else {
+        return Error(Store)
+    }
+    let mut q = take saved
+    if list.len(q.items) >= 128u64 {
+        return Error(Busy)
+    }
+    let pilot = match store.fetch(tx, t.pilots, caller.subject) ?=> |_| Store {
+        Some(n) => n,
+        None => {
+            let n = q.next_pilot
+            if n == 0xffffffffu32 {
+                return Error(Busy)
+            }
+            q.next_pilot += 1u32
+            store.put(mut tx, t.pilots, caller.subject, n) ?=> |_| Store
+            n
+        }
+    }
+    list.push(mut q.items, Ordered(pilot, action: command.action))
+    store.put(mut tx, t.pending, 0u8, q) ?=> |_| Store
+    Ok(())
+}
+
+pub fn step(mut w: arena.World, items: List[Ordered]) {
+    list.clear(mut w.retired)
+    list.clear(mut w.events)
+    for order in items {
+        let pilot = order.pilot
+        let old = arena.bot_of(w, pilot)
+        match order.action {
+            Spawn(design) => {
+                if let Some(slot) = old {
+                    arena.scrap(mut w, slot, arena.WITHDRAWN)
+                }
+                let _ = arena.spawn(mut w, int.widen(design), pilot)
+            },
+            Floor(n) => {
+                let _ = arena.set_floor(mut w, int.widen(n))
+            },
+            Steer(throttle, turn, a, b) => {
+                if let Some(slot) = old {
+                    let gas: f64 = float.from_int(throttle)
+                    let steer: f64 = float.from_int(turn)
+                    arena.steer(mut w, slot, pilot, std.float.clamp(gas / 127.0, -1.0, 1.0),
+                        std.float.clamp(steer / 127.0, -1.0, 1.0), a, b)
+                }
+            },
+            Auto(on) => {
+                if let Some(slot) = old {
+                    arena.set_auto(mut w, slot, pilot, on)
+                }
+            },
+            Withdraw => {
+                if let Some(slot) = old {
+                    arena.scrap(mut w, slot, arena.WITHDRAWN)
+                }
+            },
+        }
+    }
+    arena.advance_frame(mut w)
+}
+
+pub fn advance(mut tx: store.Tx, t: Tables, caller: runner.Caller, take at: u64) -> Result[u64,
+    Error] {
+    if caller.issuer != TICK_OWNER {
+        return Error(Forbidden)
+    }
+    let Some(config) = store.fetch(tx, t.config, 0u8) ?=> |_| Store else {
+        return Error(Closed)
+    }
+    let Some(saved) = store.fetch(tx, t.state, 0u8) ?=> |_| Store else {
+        return Error(Store)
+    }
+    if at != saved.tick + 1u64 {
+        return Error(Invalid)
+    }
+    let Some(queue) = store.fetch(tx, t.pending, 0u8) ?=> |_| Store else {
+        return Error(Store)
+    }
+    let mut w = checkpoint.resume(config, saved)
+    step(mut w, queue.items)
+    for retired in w.retired {
+        store.put(mut tx, t.reports, retired.serial, Report(tick: at,
+            standing: retired)) ?=> |_| Store
+    }
+    for b in w.bots {
+        if b.live {
+            store.put(mut tx, t.reports, b.serial, Report(tick: at, standing: arena.standing(
+                b))) ?=> |_| Store
+        }
+    }
+    store.put(mut tx, t.state, 0u8, checkpoint.image(w)) ?=> |_| Store
+    store.put(mut tx, t.pending, 0u8, Queue(next_pilot: queue.next_pilot,
+        items: list.new())) ?=> |_| Store
+    Ok(at)
+}
+
+pub fn register(mut r: runner.Registry[session.Access, Tables]) -> Result[(),
+    runner.RegisterError] {
+    session.register_room(mut r)?
+    runner.transact_recovered(mut r, code.describe(input), 2097152u64, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(boot), 16777216u64, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(advance), 33554432u64, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(session.sample), 8388608u64,
+        runner.DEFAULT_STEPS)
+}
+
+pub fn replay() -> runner.ReplayEntry[session.Access, Tables] {
+    runner.replay_entry(code.describe(register), code.describe(schema), PLACE_BYTES)
+}

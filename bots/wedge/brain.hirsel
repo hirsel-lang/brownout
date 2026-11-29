@@ -1,7 +1,7 @@
 // WEDGE: the beginner shover. No weapon: get the lip under them and keep pushing
 // until they are in the Smelter Moat. Backs off and re-charges when a shove stalls.
 
-pub type Memory { stalled: u64, backing: u64 }
+pub type Memory: codec + send { stalled: u64, backing: u64 }
 
 pub fn boot() -> Memory { Memory(stalled: 0, backing: 0) }
 

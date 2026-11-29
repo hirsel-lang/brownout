@@ -1,0 +1,96 @@
+fn asset(path: Bytes) -> Option[std.wsock.Asset] {
+    if path == b"/" || path == b"/index.html" {
+        return Some(std.wsock.Asset(name: "web/index.html",
+            content_type: "text/html; charset=utf-8"))
+    }
+    for name in["app.js", "wire.js", "vendor/three.module.min.js", "vendor/three.core.min.js",
+        "style.css"] {
+        let mut route = string.from("/")
+        string.push(mut route, name)
+        if path == string.as_bytes(route) {
+            let mut file = string.from("web/")
+            string.push(mut file, name)
+            return Some(std.wsock.Asset(name: take file, content_type: if name == "style.css" {
+                "text/css"
+            } else {
+                "text/javascript"
+            }))
+        }
+    }
+    if path == b"/abi.hirsel" {
+        return Some(std.wsock.Asset(name: "botapi/abi.hirsel", content_type: "text/plain"))
+    }
+    for bot in["wedge", "flipper", "drum", "bar", "axe", "plow", "dummy", "gremlin_div",
+        "gremlin_loop", "gremlin_oom"] {
+        for blueprint in[true, false] {
+            if !blueprint && bot == "dummy" {
+                continue
+            }
+            let mut route = if blueprint {
+                string.from("/blueprint/")
+            } else {
+                string.from("/src/")
+            }
+            string.push(mut route, bot)
+            string.push(mut route, if blueprint {
+                ".json"
+            } else {
+                ".hirsel"
+            })
+            if path == string.as_bytes(route) {
+                let mut name = string.from("bots/")
+                string.push(mut name, bot)
+                string.push(mut name, if blueprint {
+                    "/blueprint.json"
+                } else {
+                    "/brain.hirsel"
+                })
+                return Some(std.wsock.Asset(name: take name, content_type: if blueprint {
+                    "application/json"
+                } else {
+                    "text/plain"
+                }))
+            }
+        }
+    }
+    None
+}
+
+fn mint(_seed: (), _t: directory.arenas.Tables, _arg: ()) -> Result[(), Capacity] {
+    Ok(())
+}
+
+fn bind(_grant: (), token: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
+    directory.arenas.player(token)
+}
+
+pub fn replay() -> runner.ReplayEntry[(), directory.arenas.Tables] {
+    runner.replay_entry(code.describe(directory.arenas.register), code.describe(
+        directory.arenas.schema), 4194304u64)
+}
+
+pub fn main(data: Dir, web: Dir, net: Net, clock: Clock, random: Random, tasks: Tasks, args: Args,
+    process: Process, errors: Stderr) -> Result[(), Exit] waits {
+    runner.main(args, process, errors, tasks, clock, code.describe(directory.arenas.register),
+        code.describe(directory.arenas.schema), scoped fn(take stop: Receiver[()]) -> Result[
+        runner.Ended, runner.MainError] waits {
+        let mut session = runner.wire_defaults(1048576u64)
+        session.n_pool = 67108864u64
+        session.site = Some(std.wsock.Site(dir: web, find: asset))
+        let grants: runner.Grants[(), directory.arenas.Tables, ()] = runner.Grants(attempt: None,
+            call: None, claim: None, bind: Some(runner.Mint(seed: (), mint: mint,
+            mint_bytes: 4096u64, mint_steps: runner.DEFAULT_STEPS)))
+        let cfg: runner.PlaceConfig[(), directory.arenas.Tables, ()] = runner.PlaceConfig(
+            backing: Disk(data), sizes: store.default_settings(),
+            selection: runner.launch_selection(args) ?=> Usage, place: code.describe(
+            directory.arenas.register), n_place: 4194304u64, on_migrate: None,
+            schema: code.describe(directory.arenas.schema), session: take session,
+            max_sessions: 64u64, proxies: list.new(), publisher_bytes: Some(16777216u64),
+            listen: Tcp(Addr(ip: V4(0u32), port: 8080u16)), net, tasks, clock, random,
+            stop: runner.Stop(lag_ms: 0, grace_ms: 1000), wire: Some(runner.wire(code.describe(
+            bind), 32768u64, runner.DEFAULT_STEPS)), grants: Some(take grants), triggers: None,
+            idle: None)
+        Ok(runner.operate_report(take cfg, take stop, result.unwrap(runner.status_root()), None,
+            errors) ?=> Start)
+    })
+}

@@ -1,6 +1,6 @@
 // Hostile sample: never returns. `bound steps` ends the tick with OutOfTime.
 
-pub type Memory { n: u64 }
+pub type Memory: codec + send { n: u64 }
 
 pub fn boot() -> Memory { Memory(n: 0) }
 

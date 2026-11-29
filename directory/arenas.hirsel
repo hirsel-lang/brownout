@@ -1,0 +1,201 @@
+// A Lobby credential is a player-generated 32-byte secret. Store rows and
+// arena sessions identify its holder by the digest Runner binds here.
+pub const PLAYER: u8 = 2u8
+
+pub const PUBLIC: u64 = 1u64
+
+const PRIVATE_LIMIT: u64 = 8u64
+
+const BOT_LIMIT: u64 = 200u64
+
+pub type Setup: codec + send {
+    id: u64,
+    seed: u64,
+    floor: u64,
+    hazards: bool
+}
+
+pub type Info: codec + send {
+    id: u64,
+    seed: u64,
+    port: u16,
+    name: String,
+    floor: u64,
+    hazards: bool
+}
+
+pub fn arena_port(id: u64) -> u16 {
+    int.narrow(8096u64 + id)
+}
+
+pub type Create: codec + send {
+    name: String,
+    code: String,
+    passcode: String,
+    floor: u64,
+    hazards: bool
+}
+
+pub type Join: codec + send {
+    code: String,
+    passcode: String
+}
+
+pub type Admission: codec + send {
+    arena: Info,
+    owner: bool
+}
+
+pub type Refusal: codec + send = Denied | Full | Invalid | Unavailable
+
+type Private: codec + send {
+    arena: Info,
+    owner: Bytes,
+    password: String,
+    members: u64,
+}
+
+pub type Tables: shareable + send {
+    private_rooms: store.Table[Bytes, Private],
+    admissions: store.Table[(u64, Bytes), Admission],
+    count: store.Table[u8, u64],
+}
+
+pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let rooms = store.declare_table(mut d, "private_arenas", std.codec.key_bytes(),
+        (std.codec.of() : std.codec.Codec[Private]))?
+    let private_rooms = store.finish(mut d, take rooms)?
+    let members = store.declare_table(mut d, "admissions", (std.codec.key_of() : std.codec.Key[(u64,
+        Bytes)]), (std.codec.of() : std.codec.Codec[Admission]))?
+    let admissions = store.finish(mut d, take members)?
+    let count = store.declare_table(mut d, "limits", std.codec.key_u8(), std.codec.of_u64())?
+    Ok(Tables(private_rooms: take private_rooms, admissions: take admissions, count: store.finish(
+        mut d, take count)?))
+}
+
+pub fn public_arena() -> Info {
+    Info(id: PUBLIC, seed: 7002u64, port: arena_port(PUBLIC), name: "Brownout", floor: 6u64,
+        hazards: true)
+}
+
+fn list_arenas(_tx: store.Tx, _tables: Tables, take _arg: ()) -> Result[runner.Answer[List[Info]],
+    Capacity] {
+    let mut arenas: List[Info] = list.new()
+    list.push(mut arenas, public_arena())
+    Ok(runner.Answer(value: take arenas, covers: runner.covers()))
+}
+
+fn digest(value: Bytes) -> Bytes {
+    let mut hashed: Bytes = list.with_capacity(32u64)
+    for byte in std.sha256.hash(value) {
+        list.push(mut hashed, byte)
+    }
+    take hashed
+}
+
+pub fn player(token: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
+    if list.len(token) != 32u64 {
+        return Error(Rejected)
+    }
+    Ok(runner.BoundCaller(caller: store.Caller(issuer: PLAYER, subject: digest(token)),
+        expires_at_ms: None))
+}
+
+fn create(mut tx: store.Tx, t: Tables, caller: runner.Caller, take req: Create) -> Result[Info,
+    Refusal] {
+    if caller.issuer != PLAYER {
+        return Error(Denied)
+    }
+    if string.byte_len(req.name) == 0 || string.byte_len(req.name) > 64 || string.byte_len(
+        req.code) < 8 || string.byte_len(req.code) > 64 || string.byte_len(req.passcode) > 64 ||
+        req.floor > BOT_LIMIT {
+        return Error(Invalid)
+    }
+    let code_key = digest(string.as_bytes(req.code))
+    if let Some(_) = store.fetch(tx, t.private_rooms, code_key) ?=> |_| Unavailable {
+        return Error(Invalid)
+    }
+    let count = match store.fetch(tx, t.count, 0u8) ?=> |_| Unavailable {
+        Some(n) => n,
+        None => 0u64
+    }
+    let used = match store.fetch(tx, t.count, 1u8) ?=> |_| Unavailable {
+        Some(n) => n,
+        None => 0u64
+    }
+    if count >= PRIVATE_LIMIT || req.floor > BOT_LIMIT - used {
+        return Error(Full)
+    }
+    let id = 2u64 + count
+    let info = Info(id, seed: store.info(mut tx).seed, port: arena_port(id), name: string.from(
+        req.name), floor: req.floor, hazards: req.hazards)
+    let password = if string.byte_len(req.passcode) == 0 {
+        string.new()
+    } else {
+        std.argon2.hash(string.as_bytes(req.passcode), code_key,
+            std.argon2.recommended()) ?=> |_| Unavailable
+    }
+    store.put(mut tx, t.private_rooms, code_key, Private(arena: clone(info), owner: clone(
+        caller.subject), password: take password, members: 1u64)) ?=> |_| Unavailable
+    store.put(mut tx, t.admissions, (info.id, clone(caller.subject)), Admission(arena: clone(info),
+        owner: true)) ?=> |_| Unavailable
+    store.put(mut tx, t.count, 0u8, count + 1u64) ?=> |_| Unavailable
+    store.put(mut tx, t.count, 1u8, used + req.floor) ?=> |_| Unavailable
+    Ok(take info)
+}
+
+fn lookup(mut tx: store.Tx, t: Tables, caller: runner.Caller, take req: Join) -> Result[Admission,
+    Refusal] {
+    if caller.issuer != PLAYER {
+        return Error(Denied)
+    }
+    if string.byte_len(req.code) == 0 {
+        return Ok(Admission(arena: public_arena(), owner: false))
+    }
+    if string.byte_len(req.code) > 64 || string.byte_len(req.passcode) > 64 {
+        return Error(Invalid)
+    }
+    let code_key = digest(string.as_bytes(req.code))
+    let Some(take stored) = store.fetch(tx, t.private_rooms, code_key) ?=> |_| Unavailable else {
+        return Error(Denied)
+    }
+    let mut room = take stored
+    let key: (u64, Bytes) = (room.arena.id, clone(caller.subject))
+    if let Some(take prior) = store.fetch(tx, t.admissions, key) ?=> |_| Unavailable {
+        return Ok(take prior)
+    }
+    if string.byte_len(room.password) != 0 && !(std.argon2.verify(string.as_bytes(req.passcode),
+        string.as_bytes(room.password)) ?=> |_| Unavailable) {
+        return Error(Denied)
+    }
+    if room.members >= 64u64 {
+        return Error(Full)
+    }
+    let result = Admission(arena: clone(room.arena), owner: false)
+    room.members += 1
+    store.put(mut tx, t.private_rooms, code_key, room) ?=> |_| Unavailable
+    store.put(mut tx, t.admissions, key, result) ?=> |_| Unavailable
+    Ok(take result)
+}
+
+pub fn admitted(mut tx: store.Tx, t: Tables, caller: runner.Caller, take id: u64) -> Result[
+    Admission, Refusal] {
+    if caller.issuer != PLAYER {
+        return Error(Denied)
+    }
+    if id == PUBLIC {
+        return Ok(Admission(arena: public_arena(), owner: false))
+    }
+    let Some(take member) = store.fetch(tx, t.admissions, (id, clone(
+        caller.subject))) ?=> |_| Unavailable else {
+        return Error(Denied)
+    }
+    Ok(take member)
+}
+
+pub fn register(mut r: runner.Registry[(), Tables]) -> Result[(), runner.RegisterError] {
+    runner.query(mut r, code.describe(list_arenas), runner.slots(), 65536u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(create), 134217728u64, runner.DEFAULT_STEPS)?
+    runner.transact_recovered(mut r, code.describe(lookup), 134217728u64, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(admitted), 65536u64, runner.DEFAULT_STEPS)
+}

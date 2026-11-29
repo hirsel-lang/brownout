@@ -12,7 +12,7 @@
 // right (clockwise seen from above), so `left = drive + bearing` steers at it.
 
 /// The human link. `linked` is false while the bot drives itself.
-pub type Pilot { linked: bool, throttle: f64, steer: f64, a: bool, b: bool }
+pub type Pilot: codec + send { linked: bool, throttle: f64, steer: f64, a: bool, b: bool }
 
 /// One radar return, nearest first. `closing` is the range rate, positive when
 /// the gap shrinks. `mass` is in kilograms.

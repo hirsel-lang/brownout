@@ -3,9 +3,11 @@
 .hirsel-core/
 .hirsel-debug/
 work/
-exec-profiles.toml
 brownout
 *.dwp
 *.dwo
 .DS_Store
 __pycache__/
+
+/data/
+/bin/

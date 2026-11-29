@@ -1,0 +1,74 @@
+// The designs the arena knows: the six premades, a brainless dummy for
+// drills, and three hostile gremlins that prove the ECU fence.
+
+pub const PREMADES: u64 = 6
+pub const WEDGE: u64 = 0
+pub const FLIPPER: u64 = 1
+pub const DRUM: u64 = 2
+pub const BAR: u64 = 3
+pub const AXE: u64 = 4
+pub const PLOW: u64 = 5
+pub const DUMMY: u64 = 6
+pub const GREMLIN_LOOP: u64 = 7
+pub const GREMLIN_DIV: u64 = 8
+pub const GREMLIN_OOM: u64 = 9
+pub const COUNT: u64 = 10
+
+pub type Roster: codec + send { designs: List[parts.Design], brain_of: List[u8] }
+
+pub fn dir_name(design: u64) -> String {
+    if design == WEDGE { "wedge" }
+    else if design == FLIPPER { "flipper" }
+    else if design == DRUM { "drum" }
+    else if design == BAR { "bar" }
+    else if design == AXE { "axe" }
+    else if design == PLOW { "plow" }
+    else if design == DUMMY { "dummy" }
+    else if design == GREMLIN_LOOP { "gremlin_loop" }
+    else if design == GREMLIN_DIV { "gremlin_div" }
+    else { "gremlin_oom" }
+}
+
+pub fn load(root: Dir) -> Result[Roster, String] waits {
+    let mut designs: List[parts.Design] = list.new()
+    let mut brain_of: List[u8] = list.new()
+    for i in 0 .. COUNT {
+        let mut path = dir_name(i)
+        string.push(mut path, "/blueprint.json")
+        let src = match std.file.read_string(root, path) {
+            Ok(take s) => take s,
+            Error(_) => return Error(take path),
+        }
+        let d = match parts.parse(src) {
+            Ok(take d) => take d,
+            Error(take why) => {
+                let mut e = string.from(dir_name(i))
+                string.push(mut e, ": ")
+                string.push(mut e, why)
+                return Error(take e)
+            }
+        }
+        let report = parts.check(d)
+        if list.len(report.errors) > 0 {
+            let mut e = string.from(dir_name(i))
+            string.push(mut e, ": ")
+            string.push(mut e, report.errors[0])
+            return Error(take e)
+        }
+        let Some(code) = brains.by_name(d.brain) else {
+            let mut e = string.from(dir_name(i))
+            string.push(mut e, ": unknown brain ")
+            string.push(mut e, d.brain)
+            return Error(take e)
+        }
+        list.push(mut brain_of, code)
+        list.push(mut designs, take d)
+    }
+    Ok(Roster(designs: take designs, brain_of: take brain_of))
+}
+
+/// A fresh arena over the roster.
+pub fn arena(root: Dir, seed: u64) -> Result[arena.World, String] waits {
+    let Roster(designs: take designs, brain_of: take brain_of) = load(root)?
+    Ok(arena.new(take designs, take brain_of, seed))
+}

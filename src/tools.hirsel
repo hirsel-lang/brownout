@@ -1,0 +1,207 @@
+fn say(out: Stdout, s: String) waits {
+    let mut line = string.from(s)
+    string.push(mut line, "\n")
+    let _ = stdout.write(out, line)
+}
+
+fn run_drill(root: Dir, out: Stdout, which: u64) -> bool waits {
+    let r = if which == 0 {
+        game.drill.drive_straight(root)
+    } else if which == 1 {
+        game.drill.self_right(root)
+    } else if which == 2 {
+        game.drill.shove_dummy(root)
+    } else if which == 3 {
+        game.drill.spinner_hit(root)
+    } else if which == 4 {
+        game.drill.containment(root)
+    } else {
+        game.drill.melee(root)
+    }
+    match r {
+        Ok(d) => {
+            say(out, game.drill.line(d));
+            d.pass
+        },
+        Error(e) => {
+            say(out, e);
+            false
+        },
+    }
+}
+
+fn drill_name(which: u64) -> String {
+    if which == 0 {
+        "drive_straight"
+    } else if which == 1 {
+        "self_right"
+    } else if which == 2 {
+        "shove_dummy"
+    } else if which == 3 {
+        "spinner_hit"
+    } else if which == 4 {
+        "containment"
+    } else {
+        "melee"
+    }
+}
+
+fn drills(root: Dir, out: Stdout, name: String) -> bool waits {
+    let mut all = true
+    let mut ran: u64 = 0
+    for which in 0u64 .. 6 {
+        if name == "all" || name == drill_name(which) {
+            ran += 1
+            if !run_drill(root, out, which) {
+                all = false
+            }
+        }
+    }
+    if ran == 0 {
+        say(out, "drills: drive_straight self_right shove_dummy spinner_hit containment melee")
+    }
+    all && ran > 0
+}
+
+fn check_files(root: Dir, out: Stdout, blueprint: String, brain: Option[String]) -> bool waits {
+    let src = match std.file.read_string(root, blueprint) {
+        Ok(take s) => take s,
+        Error(_) => {
+            say(out, "cannot read the blueprint");
+            return false
+        },
+    }
+    let d = match game.parts.parse(src) {
+        Ok(take d) => take d,
+        Error(take e) => {
+            say(out, e);
+            return false
+        },
+    }
+    let report = game.parts.check(d)
+    let _ = stdout.write(out, game.parts.ascii(d))
+    let mut line = string.from(d.name)
+    string.push(mut line, ": cost ")
+    string.push_u64(mut line, report.cost)
+    string.push(mut line, "/100, mass ")
+    std.float.push_fixed64(mut line, report.mass, 0)
+    string.push(mut line, " kg, structural ")
+    string.push_u64(mut line, report.structural)
+    string.push(mut line, "/14, wheels ")
+    string.push_u64(mut line, report.wheels)
+    string.push(mut line, ", devices ")
+    string.push_u64(mut line, report.devices)
+    string.push(mut line, ", collision proxies ")
+    string.push_u64(mut line, report.proxies)
+    string.push(mut line, "/6, ground contacts ")
+    string.push_u64(mut line, report.contacts)
+    say(out, line)
+    let mut ok = list.len(report.errors) == 0
+    for i in 0 .. list.len(report.errors) {
+        let mut e = string.from("  refused: ")
+        string.push(mut e, report.errors[i])
+        say(out, e)
+    }
+    if let Some(path) = brain {
+        match std.file.read_string(root, path) {
+            Ok(code) => {
+                let found = game.lint.check(code)
+                for i in 0 .. list.len(found) {
+                    let mut e = string.from("  ECU refused: ")
+                    string.push(mut e, found[i])
+                    say(out, e)
+                }
+                if list.len(found) > 0 {
+                    ok = false
+                } else {
+                    say(out, "  ECU source fits the v1 profile")
+                }
+            },
+            Error(_) => {
+                say(out, "cannot read the ECU source");
+                ok = false
+            },
+        }
+    }
+    say(out, if ok {
+        "accepted"
+    } else {
+        "refused"
+    })
+    ok
+}
+
+pub fn main(root: Dir, clock: Clock, argv: Args, out: Stdout) -> Result[(), Exit] waits {
+    let mut spec = cli.spec("brownout", "Brownout robot tools")
+    let top = cli.root(spec)
+    let run_drills = cli.sub(mut spec, top, "drill", "Run deterministic physics drills")
+    let which = cli.arg(mut spec, run_drills, "name", "Drill name or all", false)
+    let bench = cli.sub(mut spec, top, "bench", "Measure arena ticks")
+    let population = cli.integer(mut spec, bench, "bots", None, "N", "Premade bots, up to 200")
+    cli.default_to(mut spec, "60")
+    let duration = cli.integer(mut spec, bench, "ticks", None, "N",
+        "Ticks to measure, at least 100")
+    cli.default_to(mut spec, "600")
+    let check = cli.sub(mut spec, top, "check", "Check a blueprint and optional ECU source")
+    let blueprint = cli.arg(mut spec, check, "blueprint", "Blueprint JSON path", true)
+    let brain = cli.arg(mut spec, check, "brain", "ECU source path", false)
+    let parsed = match cli.parse(spec, argv, None, 8u64) {
+        Run(take m) => take m,
+        Help(cmd) => {
+            say(out, cli.help(spec, cmd, 80u64));
+            return Ok(())
+        },
+        Version => {
+            say(out, "Brownout 1.0.0");
+            return Ok(())
+        },
+        Failed(err) => {
+            say(out, cli.report(spec, err));
+            return Error(Exit(status: 2u8))
+        },
+    }
+    let selected = cli.command_of(parsed, top)
+    if selected == Some(check) {
+        let source: Option[String] = match cli.arg_of(parsed, brain) {
+            Some(path) => Some(string.from(path)),
+            None => None
+        }
+        let Some(path) = cli.arg_of(parsed, blueprint) else {
+            return Error(Exit(status: 2u8))
+        }
+        if check_files(root, out, path, take source) {
+            return Ok(())
+        }
+        return Error(Exit(status: 1u8))
+    }
+    let bots = std.dir.narrow(root, "bots") ?=> |_| Exit(status: 1u8)
+    if selected == Some(run_drills) {
+        let name = match cli.arg_of(parsed, which) {
+            Some(name) => string.from(name),
+            None => string.from("all")
+        }
+        if drills(bots, out, name) {
+            return Ok(())
+        }
+        return Error(Exit(status: 1u8))
+    }
+    if selected == Some(bench) {
+        let count = option.unwrap(cli.int_of(parsed, population))
+        let ticks = option.unwrap(cli.int_of(parsed, duration))
+        if count < 0 || count > 200 || ticks < 100 {
+            return Error(Exit(status: 2u8))
+        }
+        return match game.drill.bench(bots, clock, int.narrow(count), int.narrow(ticks)) {
+            Ok(b) => {
+                say(out, game.drill.bench_line(b));
+                Ok(())
+            },
+            Error(e) => {
+                say(out, e);
+                Error(Exit(status: 1u8))
+            },
+        }
+    }
+    say(out, cli.help(spec, top, 80u64))
+    Error(Exit(status: 2u8))
+}

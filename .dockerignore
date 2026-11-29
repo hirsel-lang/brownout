@@ -1,9 +1,11 @@
 .git
-.hirsel-core
-.hirsel-debug
+**/.hirsel-core
+**/.hirsel-debug
 work
-exec-profiles.toml
+data
 brownout
 *.dwp
 *.dwo
 **/__pycache__
+
+bin
