@@ -1,0 +1,10 @@
+// compile_module replaces this member. The entry and its dependencies stay pinned.
+pub type Memory: codec + send {}
+
+pub fn boot() -> Memory {
+    Memory()
+}
+
+pub fn tick(_p: botapi.abi.Pilot, _s: botapi.abi.Sense, m: Memory) -> (botapi.abi.Cmd, Memory) {
+    (botapi.abi.idle(), m)
+}

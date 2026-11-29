@@ -1,0 +1,15 @@
+pkg_v1.Package(
+    name: "local/workshop", version: "1.0.0", charge: ChargeV1,
+    sources: [("build.hirsel", "build"), ("frame.hirsel", "frame"), ("entries.hirsel", "entries"), ("main.hirsel", "main"), ("law.hirsel", "law")],
+    dependencies: [
+        ("game", Path(package: "local/arena", major: 1, path: "../arena", authority: [Net, Dir, Tasks, Random, Clock, Process, Stderr, Secret, Cred, Args])),
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("runner", Toolchain(package: "runner", major: 1, authority: [])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
+        ("botapi", Path(package: "github.com/hirsel-lang/brownout_botapi", major: 1, path: "../botapi", authority: [])),
+        ("directory", Path(package: "local/directory", major: 1, path: "../directory", authority: [Clock, Dir, Tasks, Random])),
+    ],
+    build: Some(Build(root_limit: Some(536870912))),
+    place: Some(Place(n_place: Some(4194304))),
+    program: Some(Program(exports: Some([("replay", Export(role: Replay, function: "replay"))]), grants: Some([Dir("data/workshop"), Dir("."), Compiler, Loader("bots"), Clock, Tasks, Random, Process, Stderr, Net(Connect(cidr: "127.0.0.1/32", first_port: 8106, last_port: 8106)), Net(Listen(cidr: "127.0.0.1/32", first_port: 8106, last_port: 8106))]))),
+)

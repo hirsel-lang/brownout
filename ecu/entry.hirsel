@@ -1,0 +1,25 @@
+fn fits(size: u64) {
+    if size > 1024 {
+        fail("ECU Memory exceeds 1024 bytes")
+    }
+}
+
+const FITS: () = fits(bytes[brain.Memory])
+
+pub fn run(prior: Option[Bytes], input: botapi.abi.Input) -> (Option[Bytes], botapi.abi.Tick) {
+    let _ = FITS
+    let codec: std.codec.Codec[brain.Memory] = std.codec.of()
+    let memory = match prior {
+        None => brain.boot(),
+        Some(saved) => match std.codec.decode(codec, saved) {
+            Ok(take decoded) => take decoded,
+            Error(_) => brain.boot(),
+        },
+    }
+    let (cmd, next) = brain.tick(input.pilot, input.sense, memory)
+    let mut encoded: Bytes = list.new()
+    if let Error(_) = std.codec.encode_bounded(codec, next, mut encoded, 4096u64) {
+        return (clone(prior), TooLarge)
+    }
+    (Some(take encoded), Advanced(cmd))
+}

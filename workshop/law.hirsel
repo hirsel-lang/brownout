@@ -1,0 +1,184 @@
+fn deployment(mut db: store.Db, tables: entries.Tables, owner: store.Caller) -> Option[
+    entries.Ready] waits {
+    let read_args: (entries.Tables, store.Caller) = (clone(tables), clone(owner))
+    let read = store.run(mut db, None, read_args, fn(mut tx: store.Tx, env: (entries.Tables,
+        store.Caller)) -> Result[Option[entries.Ready], entries.Error] {
+        entries.readiness(mut tx, env.0, env.1, ())
+    })
+    let Ok(Committed(store.Done(value: take value, ..))) = take read else {
+        fail("readiness read failed")
+    }
+    take value
+}
+
+fn check_brain(c: Compiler, plan: compiler.ModuleClosure, source: String) -> compiler.ExportRef[
+    botapi.abi.Entry] waits {
+    match build.check(c, plan, source) {
+        Ok(take candidate) => take candidate,
+        Error(Diagnostics(rows)) => fail(string.from(rows[0].message)),
+        Error(Refused(Unsupported(why))) => fail(string.from(why)),
+        Error(Refused(Unavailable(why))) => fail(string.from(why)),
+        Error(Refused(Internal(why))) => fail(string.from(why)),
+        Error(_) => fail("compiler refused the ECU"),
+    }
+}
+
+fn reports(clock: Clock, bots: Dir, a: store.Caller, b: store.Caller) waits {
+    let mut db = result.unwrap(store.memory(clock, provide.random(7004u64), store.writer_opening(
+        Memory, 67108864u64, store.default_settings())))
+    let tables = result.unwrap(store.bind_declaration(mut db, Migrate, game.main.schema))
+    let roster = result.unwrap(game.roster.load(bots))
+    let cfg = game.checkpoint.Config(id: 1u64, seed: 7003u64, revision: game.checkpoint.revision(
+        roster), floor: 0u64, hazards: false, roster: take roster)
+    let author = store.Caller(issuer: game.main.TICK_OWNER, subject: b"tick")
+    let made_args: (game.main.Tables, store.Caller, game.checkpoint.Config) = (clone(tables), clone(
+        author), take cfg)
+    let made = store.run(mut db, None, made_args, fn(mut tx: store.Tx, env: (game.main.Tables,
+        store.Caller, game.checkpoint.Config)) -> Result[u64, game.main.Error] {
+        game.main.boot(mut tx, env.0, env.1, clone(env.2))
+    })
+    let Ok(Committed(_)) = made else {
+        fail("arena boot failed")
+    }
+    let input_args: (game.main.Tables, store.Caller) = (clone(tables), clone(a))
+    let input = store.run(mut db, None, input_args, fn(mut tx: store.Tx, env: (game.main.Tables,
+        store.Caller)) -> Result[(), game.main.Error] {
+        game.main.input(mut tx, env.0, env.1, game.main.Input(arena_id: 1u64, action: Spawn(0u16)))
+    })
+    let Ok(Committed(_)) = input else {
+        fail("player spawn failed")
+    }
+    let ticked_args: (game.main.Tables, store.Caller) = (clone(tables), take author)
+    let ticked = store.run(mut db, None, ticked_args, fn(mut tx: store.Tx, env: (game.main.Tables,
+        store.Caller)) -> Result[u64, game.main.Error] {
+        game.main.advance(mut tx, env.0, env.1, 1u64)
+    })
+    let Ok(Committed(_)) = ticked else {
+        fail("arena advance failed")
+    }
+    let players: Inline[(store.Caller, bool), 2] =[(clone(a), true), (clone(b), false)]
+    for (caller, owns) in players {
+        let read_args: (game.main.Tables, store.Caller) = (clone(tables), clone(caller))
+        let read = store.run(mut db, None, read_args, fn(mut tx: store.Tx, env: (game.main.Tables,
+            store.Caller)) -> Result[Option[game.main.Report], game.main.Error] {
+            game.main.fight_report(mut tx, env.0, env.1, ())
+        })
+        let Ok(Committed(store.Done(value, ..))) = read else {
+            fail("report query failed")
+        }
+        match value {
+            Some(report) => if !owns || report.tick != 1 || report.standing.pilot == 0 {
+                fail("private report has the wrong player or tick")
+            },
+            None => if owns {
+                fail("player lost their own report")
+            },
+        }
+    }
+    result.unwrap(store.close(take db))
+}
+
+type Counter: codec {
+    n: u64
+}
+
+@test
+fn two_players(assets: Dir, bots: Dir, c: Compiler, loader: Loader, clock: Clock) -> Result[(),
+    ()] waits {
+    let plan = result.unwrap(build.closure(assets))
+    let source = result.unwrap(std.file.read_string(bots, "wedge/brain.hirsel"))
+    let candidate = result.unwrap(build.assess(c, plan, source))
+    let mut token: Bytes = list.new()
+    list.fill(mut token, 32u64, 7u8)
+    let a = result.unwrap(directory.arenas.player(token)).caller
+    token[0] = 8u8
+    let b = result.unwrap(directory.arenas.player(token)).caller
+    reports(clock, bots, a, b)
+    let mut db = result.unwrap(store.memory(clock, provide.random(7003u64), store.writer_opening(
+        Memory, 67108864u64, store.default_settings())))
+    let tables = result.unwrap(store.bind_declaration(mut db, Migrate, entries.schema))
+    let blueprint = result.unwrap(std.file.read_string(bots, "wedge/blueprint.json"))
+    let design = entries.Design(chip: result.unwrap(game.parts.parse(blueprint)).chip,
+        revision: build.revision(candidate), blueprint: take blueprint, source: clone(source))
+    let mut live: Map[Bytes, main.Live] = map.new()
+    let saved = main.install(loader, mut live, a.subject, take design, candidate.key,
+        candidate.entry, scoped fn(subject: Bytes, take selected: entries.Design) ->
+        main.Reply waits {
+        let args: (entries.Tables, entries.Publish) = (clone(tables), entries.Publish(owner: clone(
+            subject), design: take selected))
+        let result = store.run(mut db, None, args, fn(mut tx: store.Tx, env: (entries.Tables,
+            entries.Publish)) -> Result[u64, entries.Error] {
+            entries.publish(mut tx, env.0, store.Caller(issuer: entries.WRITER,
+                subject: b"workshop"), clone(env.1))
+        })
+        let Ok(Committed(store.Done(value: gen, ..))) = result else {
+            fail("workshop publication failed")
+        }
+        Deployed(gen)
+    })
+    let Deployed(1u64) = saved else {
+        fail("first generation did not deploy")
+    }
+    if let Some(_) = deployment(mut db, tables, b) {
+        fail("second player saw the first design")
+    }
+    let mut world = result.unwrap(game.roster.arena(bots, 7003u64))
+    let slot = option.unwrap(game.spawn_at(mut world, game.roster.WEDGE, 0.0, 0.0, 0.0, 1u32))
+    let chip = world.bots[slot].chip
+    let sense = game.sense(world, slot, game.parts.chip_steps(chip))
+    let pilot = botapi.abi.Pilot(linked: true, throttle: 1.0, steer: 0.0, a: false, b: false)
+    let mut mem = game.brains.boot(game.brains.CUSTOM)
+    let first = game.brains.custom(option.unwrap(map.get(live, a.subject)).entry, mut mem, pilot,
+        sense, game.parts.chip_bytes(chip))
+    if first.fault != game.brains.OK || !float.eq(first.cmd.left, 1.0) {
+        fail("deployed wedge did not drive")
+    }
+    let mut bad = string.from(source)
+    string.push(mut bad, "\npub fn edit() -> u64 { false }\n")
+    let Error(Diagnostics(rows)) = build.assess(c, plan, bad) else {
+        fail("invalid edit accepted")
+    }
+    if list.len(rows) == 0 || string.byte_len(rows[0].file) == 0 || rows[0].line < 2 ||
+        rows[0].column == 0 {
+        fail("edit lost its source position")
+    }
+    let Some(prior) = deployment(mut db, tables, a) else {
+        fail("invalid edit unpublished wedge")
+    }
+    if prior.generation != 1 || prior.revision.digest != build.revision(candidate).digest {
+        fail("invalid edit replaced wedge")
+    }
+    let next = game.brains.custom(option.unwrap(map.get(live, a.subject)).entry, mut mem, pilot,
+        sense, game.parts.chip_bytes(chip))
+    if next.fault != game.brains.OK || !float.eq(next.cmd.right, 1.0) {
+        fail("last good ECU stopped")
+    }
+    for (path, expected) in[("gremlin_loop/brain.hirsel", game.brains.OUT_OF_TIME), (
+        "gremlin_div/brain.hirsel", game.brains.DIVISION), ("gremlin_oom/brain.hirsel",
+        game.brains.CAPACITY)] {
+        let gremlin = check_brain(c, plan, result.unwrap(std.file.read_string(bots, path)))
+        let hostile = result.unwrap(build.load(loader, gremlin))
+        let mut prior_bytes: Bytes = list.new()
+        result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[Counter]), Counter(
+            n: 37u64), mut prior_bytes))
+        mem = Custom(Some(clone(prior_bytes)))
+        let out = game.brains.custom(hostile, mut mem, pilot, sense, game.parts.chip_bytes(chip))
+        let Custom(Some(after)) = view mem else {
+            fail("fault dropped memory")
+        }
+        if out.fault != expected || after != prior_bytes || !float.eq(out.cmd.left, 0.0) ||
+            !float.eq(out.cmd.right, 0.0) {
+            fail(string.from(path))
+        }
+        for i in 0u64 .. 8 {
+            if out.cmd.fire[i] || !float.eq(out.cmd.spin[i], 0.0) {
+                fail("fault drove a weapon actuator")
+            }
+        }
+        if expected == game.brains.DIVISION && out.site == 0 {
+            fail("lost gremlin division site")
+        }
+    }
+    result.unwrap(store.close(take db))
+    Ok(())
+}

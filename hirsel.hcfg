@@ -1,5 +1,5 @@
 pkg_v1.Workspace(
-    members: ["lobby", "arena", "directory", "botapi",
+    members: ["lobby", "arena", "directory", "workshop", "ecu", "botapi",
         "bots/axe", "bots/bar", "bots/drum", "bots/flipper", "bots/gremlin_div", "bots/gremlin_loop", "bots/gremlin_oom", "bots/plow", "bots/wedge"],
     root_package: Some(Package(
         name: "local/brownout", version: "1.0.0", charge: ChargeV1,
@@ -7,10 +7,12 @@ pkg_v1.Workspace(
         dependencies: [
             ("std", Toolchain(package: "std", major: 1, authority: [])),
             ("cli", Toolchain(package: "cli", major: 1, authority: [])),
+            ("workshop", Path(package: "local/workshop", major: 1, path: "workshop",
+                authority: [Loader, Compiler, Net, Dir, Clock, Tasks, Random, Process, Stderr, Args, Secret, Cred])),
             ("game", Path(package: "local/arena", major: 1, path: "arena",
                 authority: [Dir, Net, Clock, Random, Stderr, Process, Tasks, Args, Secret, Cred])),
         ],
         build: Some(Build(root_limit: Some(536870912))),
-        program: Some(Program(module: Some("tools"), function: Some("main"), grants: Some([Dir("."), Clock, Stdout]))),
+        program: Some(Program(module: Some("tools"), function: Some("main"), grants: Some([Dir("."), Compiler, Clock, Stdout]))),
     )),
 )

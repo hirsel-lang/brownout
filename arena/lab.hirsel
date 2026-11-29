@@ -1,0 +1,354 @@
+pub type Drill: codec + send {
+    name: String,
+    pass: bool,
+    skipped: bool,
+    note: String,
+    ecu: arena.Standing,
+    measurements: Map[String, f64],
+}
+
+pub type Fight: codec + send {
+    result: String,
+    ticks: u64,
+    you: arena.Standing,
+    them: arena.Standing,
+    hits_started: u64,
+    hits_taken: u64,
+    your_death: u8,
+    opponent_death: u8,
+}
+
+fn world(catalog: roster.Roster, design: parts.Design, seed: u64, quiet: bool) -> arena.World {
+    let mut designs: List[parts.Design] = clone(catalog.designs)
+    let mut codes: List[u8] = clone(catalog.brain_of)
+    list.push(mut designs, clone(design))
+    list.push(mut codes, brains.CUSTOM)
+    let mut w = arena.new(take designs, take codes, seed)
+    if quiet {
+        w.hazards_on = false;
+        w.moat_period = 0u64
+    }
+    take w
+}
+
+fn step(mut w: arena.World, entry: CodeSlot[botapi.abi.Entry]) {
+    list.clear(mut w.retired)
+    arena.advance_with(mut w, scoped fn(_design: u64, mut mem: brains.Mem, p: botapi.abi.Pilot,
+        sense: botapi.abi.Sense, cap: u64) -> brains.Outcome {
+        brains.custom(entry, mut mem, p, sense, cap)
+    })
+}
+
+fn place(mut w: arena.World, design: u64, x: f64, y: f64, yaw: f64, client: u32) -> Result[u64,
+    String] {
+    match arena.spawn_at(mut w, design, x, y, yaw, client) {
+        Some(slot) => Ok(slot),
+        None => Error(string.from("the lab arena has no free slot")),
+    }
+}
+
+fn heading(b: arena.Bot) -> f64 {
+    vec.atan2(b.m.x.y, b.m.x.x)
+}
+
+/// Full throttle from the pilot for three seconds on open floor.
+fn drill_drive(catalog: roster.Roster, entry: CodeSlot[botapi.abi.Entry], design: parts.Design) ->
+    Result[Drill, String] {
+    let mut w = world(catalog, design, 1, true)
+    let bot = place(mut w, roster.COUNT, 30.0, -20.0, std.float.PI * 0.5, 1)?
+    arena.set_auto(mut w, bot, 1, false)
+    for t in 0u64 .. 180 {
+        arena.steer(mut w, bot, 1, 1.0, 0.0, false, false)
+        step(mut w, entry)
+    }
+    let b = view w.bots[bot]
+    let ahead = b.p.y + 20.0
+    let drift = float.abs(b.p.x - 30.0)
+    let veer = float.abs(vec.wrap(heading(b) - std.float.PI * 0.5))
+    let speed = vec.dot(b.v, b.m.x)
+    let mut values: Map[String, f64] = map.new()
+    map.insert(mut values, "ahead_m", ahead)
+    map.insert(mut values, "drift_m", drift)
+    map.insert(mut values, "veer_rad", veer)
+    map.insert(mut values, "speed_mps", speed)
+    map.insert(mut values, "upright", b.m.z.z)
+    let pass = b.live && float.gt(ahead, 8.0) && float.lt(drift, 2.0) && float.lt(veer, 0.35) &&
+        float.gt(b.m.z.z, 0.9) && b.faults == 0
+    Ok(Drill(name: "drive_straight", pass, skipped: false,
+        note: "pilot holds full throttle for 3 s: ahead > 8 m, drift < 2 m, veer < 0.35 rad, upright, no ECU fault",
+        ecu: arena.standing(w.bots[bot]), measurements: take values))
+}
+
+/// Dropped on its back with its own brain in charge.
+fn drill_right(catalog: roster.Roster, entry: CodeSlot[botapi.abi.Entry], design: parts.Design) ->
+    Result[Drill, String] {
+    let mut w = world(catalog, design, 2, true)
+    let bot = place(mut w, roster.COUNT, -30.0, 10.0, 0.3, 0)?
+    arena.capsize(mut w, bot)
+    let mut inverted_at: u64 = 0
+    let mut upright_at: u64 = 0
+    for t in 0u64 .. 300 {
+        step(mut w, entry)
+        if !w.bots[bot].live {
+            break
+        }
+        if inverted_at == 0 && float.lt(w.bots[bot].m.z.z, -0.9) && w.bots[bot].scraping {
+            inverted_at = t + 1
+        }
+        if inverted_at != 0 && upright_at == 0 && float.gt(w.bots[bot].m.z.z, 0.9) &&
+            w.bots[bot].wheels_down >= 3 {
+            upright_at = t + 1
+        }
+    }
+    let b = view w.bots[bot]
+    let mut values: Map[String, f64] = map.new()
+    map.insert(mut values, "on_its_back_at_tick", float.from_int(inverted_at))
+    map.insert(mut values, "on_its_wheels_at_tick", float.from_int(upright_at))
+    map.insert(mut values, "upright", b.m.z.z)
+    map.insert(mut values, "wheels_down", float.from_int(b.wheels_down))
+    let pass = b.live && inverted_at != 0 && upright_at != 0 && float.gt(b.m.z.z, 0.9)
+    Ok(Drill(name: "self_right", pass, skipped: false,
+        note: "dropped on its back, the brain alone puts it on its wheels within 5 s (a Flipper under `sense.upside_down` is the usual way)",
+        ecu: arena.standing(w.bots[bot]), measurements: take values))
+}
+
+/// Driven flat out into a parked 195 kg dummy.
+fn drill_shove(catalog: roster.Roster, entry: CodeSlot[botapi.abi.Entry], design: parts.Design) ->
+    Result[Drill, String] {
+    let mut w = world(catalog, design, 3, true)
+    let bot = place(mut w, roster.COUNT, 20.0, 30.0, 0.0, 1)?
+    let dummy = place(mut w, roster.DUMMY, 27.0, 30.0, 0.0, 0)?
+    arena.set_auto(mut w, bot, 1, false)
+    for t in 0u64 .. 240 {
+        arena.steer(mut w, bot, 1, 1.0, 0.0, false, false)
+        step(mut w, entry)
+    }
+    let a = view w.bots[bot]
+    let d = view w.bots[dummy]
+    let pushed = d.p.x - 27.0
+    let mut values: Map[String, f64] = map.new()
+    map.insert(mut values, "dummy_pushed_m", pushed)
+    map.insert(mut values, "bot_x", a.p.x)
+    map.insert(mut values, "upright", a.m.z.z)
+    let pass = a.live && (!d.live || float.gt(pushed, 2.0)) && float.gt(a.m.z.z, 0.5)
+    Ok(Drill(name: "shove_dummy", pass, skipped: false,
+        note: "pilot holds full throttle for 4 s into a parked dummy 7 m ahead: the dummy moves > 2 m or is destroyed, and the bot stays on its wheels",
+        ecu: arena.standing(w.bots[bot]), measurements: take values))
+}
+
+/// Spin up for 200 ticks, then charge a parked dummy.
+fn drill_spinner(catalog: roster.Roster, entry: CodeSlot[botapi.abi.Entry], design: parts.Design) ->
+    Result[Drill, String] {
+    let mut w = world(catalog, design, 4, true)
+    let bot = place(mut w, roster.COUNT, -30.0, -30.0, 0.0, 1)?
+    let dummy = place(mut w, roster.DUMMY, -21.0, -30.0, 0.0, 0)?
+    arena.set_auto(mut w, bot, 1, false)
+    let mut dev: u64 = 0xffffffffffffffffu64
+    for k in 0 .. w.bots[bot].ndev {
+        if dev == 0xffffffffffffffffu64 && parts.spinner(w.bots[bot].devs[k].kind) {
+            dev = k
+        }
+    }
+    if dev == 0xffffffffffffffffu64 {
+        return Ok(Drill(name: "spinner_hit", pass: true, skipped: true,
+            note: "the blueprint has no VerticalDrum or HorizontalBar", ecu: arena.standing(
+            w.bots[bot]), measurements: map.new()))
+    }
+    let rest = w.bots[dummy].p.z
+    let mut peak: f64 = 0.0
+    let mut lift: f64 = 0.0
+    let mut hits: u64 = 0
+    for t in 0u64 .. 420 {
+        let go: f64 = if t < 200 {
+            0.0
+        } else {
+            1.0
+        }
+        arena.steer(mut w, bot, 1, go, 0.0, false, false)
+        list.clear(mut w.events)
+        peak = std.float.max(peak, float.abs(w.bots[bot].devs[dev].omega))
+        step(mut w, entry)
+        for k in 0 .. list.len(w.events) {
+            if w.events[k].kind == arena.EV_HIT {
+                hits += 1
+            }
+        }
+        if !w.bots[bot].live || !w.bots[dummy].live {
+            break
+        }
+        lift = std.float.max(lift, w.bots[dummy].p.z - rest)
+    }
+    let d = view w.bots[dummy]
+    let mut worst: f64 = 1.0
+    for k in 0 .. list.len(w.designs[roster.DUMMY].parts) {
+        if parts.alive(d.mask, k) {
+            worst = std.float.min(worst, d.hp[k] / parts.hp(w.designs[roster.DUMMY].parts[k].kind))
+        } else {
+            worst = 0.0
+        }
+    }
+    let mut values: Map[String, f64] = map.new()
+    map.insert(mut values, "hits", float.from_int(hits))
+    map.insert(mut values, "peak_spin_rad_s", peak)
+    map.insert(mut values, "dummy_lift_m", lift)
+    map.insert(mut values, "dummy_worst_part_health", worst)
+    let pass = hits >= 1 && float.gt(peak, 20.0) && float.lt(worst, 0.9)
+    Ok(Drill(name: "spinner_hit", pass, skipped: false,
+        note: "pilot stands still for 200 ticks while the brain spins the weapon up, then charges a dummy 9 m ahead: at least one hit and a dummy part under 90% health",
+        ecu: arena.standing(w.bots[bot]), measurements: take values))
+}
+
+/// The brain alone among two opponents, four seconds at its chip's full step
+/// budget and four at a quarter of it (an EMP pulse and the Tesla pylon at once).
+fn drill_load(catalog: roster.Roster, entry: CodeSlot[botapi.abi.Entry], design: parts.Design) ->
+    Result[Drill, String] {
+    let mut w = world(catalog, design, 5, true)
+    let bot = place(mut w, roster.COUNT, 0.0, -30.0, std.float.PI * 0.5, 0)?
+    let _ = place(mut w, roster.WEDGE, 9.0, -30.0, std.float.PI, 0)?
+    let _ = place(mut w, roster.DRUM, -9.0, -30.0, 0.0, 0)?
+    let mut full: u64 = 0
+    let mut ticks: u64 = 0
+    for t in 0u64 .. 480 {
+        if t == 240 {
+            full = int.widen(w.bots[bot].faults)
+        }
+        if t >= 240 {
+            w.bots[bot].emp = 2
+            w.bots[bot].zap = 2
+        }
+        step(mut w, entry)
+        if !w.bots[bot].live {
+            break
+        }
+        ticks = t + 1
+    }
+    let b = view w.bots[bot]
+    let total: u64 = int.widen(b.faults)
+    if ticks <= 240 {
+        full = total
+    }
+    let steps = parts.chip_steps(b.chip)
+    let mut values: Map[String, f64] = map.new()
+    map.insert(mut values, "ticks", float.from_int(ticks))
+    map.insert(mut values, "full_budget_steps", float.from_int(steps))
+    map.insert(mut values, "faults_at_full_budget", float.from_int(full))
+    map.insert(mut values, "quarter_budget_steps", float.from_int(steps / 4))
+    map.insert(mut values, "faults_at_quarter_budget", float.from_int(total - full))
+    let pass = total == 0
+    Ok(Drill(name: "load", pass, skipped: false,
+        note: "8 s on its own brain beside two premades, the second half browned out to a quarter of the chip's steps: no ECU fault (each fault stalls the bot for 1.5 s)",
+        ecu: arena.standing(w.bots[bot]), measurements: take values))
+}
+
+fn drill_label(k: u64) -> String {
+    if k == 0 {
+        "drive_straight"
+    } else if k == 1 {
+        "self_right"
+    } else if k == 2 {
+        "shove_dummy"
+    } else if k == 3 {
+        "spinner_hit"
+    } else {
+        "load"
+    }
+}
+
+fn run_drill(catalog: roster.Roster, entry: CodeSlot[botapi.abi.Entry], design: parts.Design,
+    which: u64) -> Result[Drill, String] {
+    if which == 0 {
+        drill_drive(catalog, entry, design)
+    } else if which == 1 {
+        drill_right(catalog, entry, design)
+    } else if which == 2 {
+        drill_shove(catalog, entry, design)
+    } else if which == 3 {
+        drill_spinner(catalog, entry, design)
+    } else {
+        drill_load(catalog, entry, design)
+    }
+}
+
+pub fn drills(catalog: roster.Roster, entry: CodeSlot[botapi.abi.Entry], design: parts.Design,
+    name: String) -> Result[List[Drill], String] {
+    let mut rows: List[Drill] = list.new()
+    for k in 0u64 .. 5 {
+        if name == "all" || name == drill_label(k) {
+            list.push(mut rows, run_drill(catalog, entry, design, k)?)
+        }
+    }
+    if list.len(rows) == 0 {
+        return Error("unknown drill")
+    }
+    Ok(take rows)
+}
+
+fn opponent_of(name: String) -> Option[u64] {
+    for k in 0 .. roster.PREMADES {
+        if name == roster.dir_name(k) {
+            return Some(k)
+        }
+    }
+    None
+}
+
+pub fn spar(catalog: roster.Roster, entry: CodeSlot[botapi.abi.Entry], design: parts.Design,
+    opponent: String) -> Result[Fight, String] {
+    let Some(foe_design) = opponent_of(opponent) else {
+        return Error("unknown premade opponent")
+    }
+    let mut w = world(catalog, design, 2026, false)
+    let me = arena.spawn_at(mut w, roster.COUNT, -16.0, 8.0, 0.0, 0)
+    let foe = arena.spawn_at(mut w, foe_design, 16.0, 8.0, std.float.PI, 0)
+    let (Some(a), Some(b)) = (me, foe) else {
+        return Error(string.from("the lab arena has no free slot"))
+    }
+    let mut ticks: u64 = 0
+    let mut dealt: u64 = 0
+    let mut taken: u64 = 0
+    let mut my_cause: u8 = 0
+    let mut foe_cause: u8 = 0
+    for t in 0 .. 1800u64 {
+        list.clear(mut w.events)
+        step(mut w, entry)
+        ticks = t + 1
+        for k in 0 .. list.len(w.events) {
+            let e = w.events[k]
+            let ea: u64 = int.widen(e.a)
+            if e.kind == arena.EV_HIT {
+                if ea == a {
+                    dealt += 1
+                } else {
+                    taken += 1
+                }
+            }
+            if e.kind == arena.EV_KILL {
+                if ea == a {
+                    my_cause = e.v
+                } else {
+                    foe_cause = e.v
+                }
+            }
+        }
+        if !w.bots[a].live || !w.bots[b].live {
+            break
+        }
+    }
+    let mine = view w.bots[a]
+    let theirs = view w.bots[b]
+    let result = if mine.live && !theirs.live {
+        "win"
+    } else if !mine.live && theirs.live {
+        "loss"
+    } else if !mine.live && !theirs.live {
+        "draw"
+    } else if mine.score > theirs.score {
+        "win on points"
+    } else if mine.score < theirs.score {
+        "loss on points"
+    } else {
+        "draw"
+    }
+    Ok(Fight(result, ticks, you: arena.standing(mine), them: arena.standing(theirs),
+        hits_started: dealt, hits_taken: taken, your_death: my_cause, opponent_death: foe_cause))
+}

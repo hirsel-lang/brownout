@@ -63,7 +63,39 @@ fn drills(root: Dir, out: Stdout, name: String) -> bool waits {
     all && ran > 0
 }
 
-fn check_files(root: Dir, out: Stdout, blueprint: String, brain: Option[String]) -> bool waits {
+fn check_source(root: Dir, c: Compiler, out: Stdout, source: String) -> bool waits {
+    let Ok(assets) = std.dir.narrow(root, "workshop/closure") else {
+        say(out, "missing ECU closure")
+        return false
+    }
+    let Ok(plan) = workshop.build.closure(assets) else {
+        say(out, "unreadable ECU closure")
+        return false
+    }
+    match workshop.build.assess(c, plan, source) {
+        Ok(_) => true,
+        Error(take error) => {
+            match workshop.main.compile_error(take error) {
+                Diagnostics(rows) => for row in rows {
+                    let mut message = string.from(row.file)
+                    string.push(mut message, ":")
+                    string.push_u64(mut message, row.line)
+                    string.push(mut message, ":")
+                    string.push_u64(mut message, row.column)
+                    string.push(mut message, " ")
+                    string.push(mut message, row.message)
+                    say(out, message)
+                },
+                Refused(why) => say(out, why),
+                _ => fail("unexpected compiler reply"),
+            }
+            false
+        },
+    }
+}
+
+fn check_files(root: Dir, c: Compiler, out: Stdout, blueprint: String, brain: Option[String]) ->
+    bool waits {
     let src = match std.file.read_string(root, blueprint) {
         Ok(take s) => take s,
         Error(_) => {
@@ -103,22 +135,14 @@ fn check_files(root: Dir, out: Stdout, blueprint: String, brain: Option[String])
         say(out, e)
     }
     if let Some(path) = brain {
-        match std.file.read_string(root, path) {
+        match std.file.read_string_bounded(root, path, game.lint.MAX_SOURCE) {
             Ok(code) => {
-                let found = game.lint.check(code)
-                for i in 0 .. list.len(found) {
-                    let mut e = string.from("  ECU refused: ")
-                    string.push(mut e, found[i])
-                    say(out, e)
-                }
-                if list.len(found) > 0 {
+                if !check_source(root, c, out, code) {
                     ok = false
-                } else {
-                    say(out, "  ECU source fits the v1 profile")
                 }
             },
             Error(_) => {
-                say(out, "cannot read the ECU source");
+                say(out, "cannot read the ECU source within 32768 bytes");
                 ok = false
             },
         }
@@ -131,7 +155,8 @@ fn check_files(root: Dir, out: Stdout, blueprint: String, brain: Option[String])
     ok
 }
 
-pub fn main(root: Dir, clock: Clock, argv: Args, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(root: Dir, c: Compiler, clock: Clock, argv: Args, out: Stdout) -> Result[(),
+    Exit] waits {
     let mut spec = cli.spec("brownout", "Brownout robot tools")
     let top = cli.root(spec)
     let run_drills = cli.sub(mut spec, top, "drill", "Run deterministic physics drills")
@@ -169,7 +194,7 @@ pub fn main(root: Dir, clock: Clock, argv: Args, out: Stdout) -> Result[(), Exit
         let Some(path) = cli.arg_of(parsed, blueprint) else {
             return Error(Exit(status: 2u8))
         }
-        if check_files(root, out, path, take source) {
+        if check_files(root, c, out, path, take source) {
             return Ok(())
         }
         return Error(Exit(status: 1u8))

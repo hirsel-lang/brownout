@@ -16,9 +16,9 @@ pub type Pilot: codec + send { linked: bool, throttle: f64, steer: f64, a: bool,
 
 /// One radar return, nearest first. `closing` is the range rate, positive when
 /// the gap shrinks. `mass` is in kilograms.
-pub type Contact { bearing: f64, range: f64, closing: f64, mass: f64 }
+pub type Contact: codec + send { bearing: f64, range: f64, closing: f64, mass: f64 }
 
-pub type Sense {
+pub type Sense: send {
     /// Arena tick (60 Hz) and the step budget this call runs under.
     tick: u64,
     steps: u64,
@@ -49,7 +49,7 @@ pub type Sense {
 
 /// `left` and `right` are track throttles in -1 .. 1. `fire[slot]` triggers a
 /// Ram, Flipper or EmpPulse; `spin[slot]` is a spinner's throttle in 0 .. 1.
-pub type Cmd { left: f64, right: f64, fire: Inline[bool, 8], spin: Inline[f64, 8] }
+pub type Cmd: send { left: f64, right: f64, fire: Inline[bool, 8], spin: Inline[f64, 8] }
 
 pub fn idle() -> Cmd {
     Cmd(left: 0.0, right: 0.0, fire: [false, false, false, false, false, false, false, false], spin: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
@@ -58,3 +58,8 @@ pub fn idle() -> Cmd {
 pub fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
     if float.lt(x, lo) { lo } else if float.gt(x, hi) { hi } else { x }
 }
+
+/// Only the trusted ECU entry constructs this result. A refused encoding stalls the bot.
+pub type Tick = Advanced(Cmd) | TooLarge
+pub type Input { pilot: Pilot, sense: Sense }
+pub type Entry = fn(Option[Bytes], Input) -> (Option[Bytes], Tick)

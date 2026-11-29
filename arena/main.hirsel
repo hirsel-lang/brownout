@@ -35,6 +35,7 @@ pub type Tables: shareable + send {
     pilots: store.Table[Bytes, u32],
     pending: store.Table[u8, Queue],
     reports: store.Table[u32, Report],
+    latest_by_pilot: store.Table[u32, u32],
 }
 
 pub type Error: codec + send = Forbidden | WrongArena | Invalid | Busy | Closed | Store
@@ -50,10 +51,11 @@ pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
     let state: store.Table[u8, checkpoint.Image] = singleton(mut d, "checkpoint", std.codec.of())?
     let pending: store.Table[u8, Queue] = singleton(mut d, "ordered_inputs", std.codec.of())?
     let pilots = store.declare_table(mut d, "ownership", std.codec.key_bytes(), std.codec.of_u32())?
+    let latest = store.declare_table(mut d, "latest_report_by_pilot", std.codec.key_u32(), std.codec.of_u32())?
     let reports = store.declare_table(mut d, "scores_faults", std.codec.key_u32(),
         (std.codec.of() : std.codec.Codec[Report]))?
     Ok(Tables(config: take config, state: take state, pilots: store.finish(mut d, take pilots)?,
-        pending: take pending, reports: store.finish(mut d, take reports)?))
+        pending: take pending, reports: store.finish(mut d, take reports)?, latest_by_pilot: store.finish(mut d, take latest)?))
 }
 
 pub fn boot(mut tx: store.Tx, t: Tables, caller: runner.Caller, take config: checkpoint.Config) ->
@@ -188,11 +190,13 @@ pub fn advance(mut tx: store.Tx, t: Tables, caller: runner.Caller, take at: u64)
     let mut w = checkpoint.resume(config, saved)
     step(mut w, queue.items)
     for retired in w.retired {
+        if retired.pilot != 0 { store.put(mut tx, t.latest_by_pilot, retired.pilot, retired.serial) ?=> |_| Store }
         store.put(mut tx, t.reports, retired.serial, Report(tick: at,
             standing: retired)) ?=> |_| Store
     }
     for b in w.bots {
         if b.live {
+            if b.client != 0 { store.put(mut tx, t.latest_by_pilot, b.client, b.serial) ?=> |_| Store }
             store.put(mut tx, t.reports, b.serial, Report(tick: at, standing: arena.standing(
                 b))) ?=> |_| Store
         }
@@ -203,9 +207,18 @@ pub fn advance(mut tx: store.Tx, t: Tables, caller: runner.Caller, take at: u64)
     Ok(at)
 }
 
+pub fn fight_report(mut tx: store.Tx, t: Tables, caller: runner.Caller, take _arg: ())
+    -> Result[Option[Report], Error] {
+    if caller.issuer != directory.arenas.PLAYER && caller.issuer != ADMIN { return Error(Forbidden) }
+    let Some(pilot) = store.fetch(tx, t.pilots, caller.subject) ?=> |_| Store else { return Ok(None) }
+    let Some(serial) = store.fetch(tx, t.latest_by_pilot, pilot) ?=> |_| Store else { return Ok(None) }
+    Ok(store.fetch(tx, t.reports, serial) ?=> |_| Store)
+}
+
 pub fn register(mut r: runner.Registry[session.Access, Tables]) -> Result[(),
     runner.RegisterError] {
     session.register_room(mut r)?
+    runner.transact_unrecovered(mut r, code.describe(fight_report), 65536u64, runner.DEFAULT_STEPS)?
     runner.transact_recovered(mut r, code.describe(input), 2097152u64, runner.DEFAULT_STEPS)?
     runner.transact_unrecovered(mut r, code.describe(boot), 16777216u64, runner.DEFAULT_STEPS)?
     runner.transact_unrecovered(mut r, code.describe(advance), 33554432u64, runner.DEFAULT_STEPS)?

@@ -1,0 +1,54 @@
+pub fn closure(assets: Dir) -> Result[compiler.ModuleClosure, std.file.Error] waits {
+    let template = std.file.read(assets, "ecu.c")?
+    let api = std.file.read(assets, "botapi.c")?
+    let mut dependencies: List[Bytes] = list.new()
+    list.push(mut dependencies, take api)
+    Ok(compiler.ModuleClosure(template: take template, dependencies: take dependencies,
+        path: "brain.hirsel", export: "github.com/hirsel-lang/brownout_ecu@1/entry/run",
+        source_limit: game.lint.MAX_SOURCE))
+}
+
+pub fn check(c: Compiler, plan: compiler.ModuleClosure, source: String) -> Result[
+    compiler.ExportRef[botapi.abi.Entry], compiler.CompileError] waits {
+    let abi: compiler.ExportAbi[botapi.abi.Entry] = compiler.export_abi()
+    compiler.compile_module(c, plan, abi, source)
+}
+
+pub fn assess(c: Compiler, plan: compiler.ModuleClosure, source: String) -> Result[
+    compiler.ExportRef[botapi.abi.Entry], compiler.CompileError] waits {
+    let compiled = check(c, plan, source)?
+    let policy = game.lint.check(source)
+    if list.len(policy) != 0 {
+        return Error(Refused(Rejected(string.from(policy[0]))))
+    }
+    Ok(take compiled)
+}
+
+pub type AdmissionError = Load(code.LoadError) | Activate(code.ActivateError)
+
+pub fn load(loader: Loader, candidate: compiler.ExportRef[botapi.abi.Entry]) -> Result[CodeSlot[
+    botapi.abi.Entry], AdmissionError] {
+    activate(loader, candidate.key, candidate.entry)
+}
+
+pub fn activate(loader: Loader, key: Inline[u8, 32], identity: Inline[u8, 32]) -> Result[CodeSlot[
+    botapi.abi.Entry], AdmissionError] {
+    let selected: Result[Code[botapi.abi.Entry], code.LoadError] = code.load(loader, key, identity)
+    let entry = (take selected) ?=> Load
+    let mut slot: CodeSlot[botapi.abi.Entry] = code.slot(loader)
+    let _ = code.activate(mut slot, 0u64, entry) ?=> Activate
+    Ok(take slot)
+}
+
+fn digest_bytes(hash: Inline[u8, 32]) -> Bytes {
+    let mut out: Bytes = list.with_capacity(32u64)
+    for byte in hash {
+        list.push(mut out, byte)
+    }
+    take out
+}
+
+pub fn revision(candidate: compiler.ExportRef[botapi.abi.Entry]) -> entries.Revision {
+    entries.Revision(key: digest_bytes(candidate.key), digest: digest_bytes(candidate.digest),
+        entry: digest_bytes(candidate.entry))
+}

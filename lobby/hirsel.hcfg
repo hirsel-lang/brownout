@@ -2,8 +2,12 @@ pkg_v1.Package(
     name: "local/lobby", version: "1.0.0", charge: ChargeV1,
     sources: [
         ("main.hirsel", "main"),
+        ("tools.hirsel", "tools"),
     ],
     dependencies: [
+        ("mcp", Toolchain(package: "mcp", major: 1, authority: [])),
+        ("workshop", Path(package: "local/workshop", major: 1, path: "../workshop", authority: [Loader, Compiler, Net, Dir, Clock, Tasks, Random, Process, Stderr, Args, Secret, Cred])),
+        ("game", Path(package: "local/arena", major: 1, path: "../arena", authority: [Net, Dir, Clock, Tasks, Random, Process, Stderr, Args, Secret, Cred])),
         ("directory", Path(package: "local/directory", major: 1, path: "../directory", authority: [Clock, Dir, Tasks, Random])),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
@@ -13,6 +17,7 @@ pkg_v1.Package(
     place: Some(Place(n_place: Some(4194304))),
     program: Some(Program(exports: Some([("replay", Export(role: Replay, function: "replay"))]),
         grants: Some([Dir("data/lobby"), Dir("."), Clock, Random, Tasks, Process, Stderr,
+            Net(Connect(cidr: "127.0.0.1/32", first_port: 8097, last_port: 8106)),
             Net(Listen(cidr: "0.0.0.0/0", first_port: 8080, last_port: 8080)),
         ]))),
 )

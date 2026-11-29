@@ -1,0 +1,111 @@
+pub const WRITER: u8 = 5u8
+
+pub type Revision: codec + send {
+    key: Bytes,
+    digest: Bytes,
+    entry: Bytes,
+}
+
+pub type Design: codec + send {
+    chip: u8,
+    revision: Revision,
+    blueprint: String,
+    source: String,
+}
+
+pub type Deployment: codec + send {
+    generation: u64,
+    design: Design,
+}
+
+pub type Ready: codec + send {
+    generation: u64,
+    revision: Revision
+}
+
+pub type Publish: codec + send {
+    owner: Bytes,
+    design: Design,
+}
+
+pub type Tables: shareable + send {
+    deployed: store.Table[Bytes, Deployment],
+}
+
+pub type Error: codec + send = Forbidden | Store
+
+pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let table = store.declare_table(mut d, "deployed", std.codec.key_bytes(),
+        (std.codec.of() : std.codec.Codec[Deployment]))?
+    Ok(Tables(deployed: store.finish(mut d, take table)?))
+}
+
+// Only the workshop that holds the loaded candidate can publish. An external
+// player cannot submit a digest or choose the subject under which it is stored.
+pub fn publish(mut tx: store.Tx, t: Tables, caller: runner.Caller, take request: Publish) -> Result[
+    u64, Error] {
+    if caller.issuer != WRITER {
+        return Error(Forbidden)
+    }
+    let generation = match store.fetch(tx, t.deployed, request.owner) ?=> |_| Store {
+        None => 1u64,
+        Some(prior) => {
+            if prior.design.revision.digest == request.design.revision.digest &&
+                prior.design.blueprint == request.design.blueprint && prior.design.source ==
+                request.design.source {
+                return Ok(prior.generation)
+            }
+            prior.generation + 1u64
+        },
+    }
+    store.put(mut tx, t.deployed, request.owner, Deployment(generation, design: clone(
+        request.design))) ?=> |_| Store
+    Ok(generation)
+}
+
+pub fn readiness(mut tx: store.Tx, t: Tables, caller: runner.Caller, take _arg: ()) -> Result[
+    Option[Ready], Error] {
+    if caller.issuer != directory.arenas.PLAYER {
+        return Error(Forbidden)
+    }
+    let Some(record) = store.fetch(tx, t.deployed, caller.subject) ?=> |_| Store else {
+        return Ok(None)
+    }
+    Ok(Some(Ready(generation: record.generation, revision: clone(record.design.revision))))
+}
+
+pub type Page: codec + send {
+    owner: Bytes,
+    generation: u64,
+    offset: u64
+}
+
+pub type Source: codec + send {
+    bytes_in: Bytes,
+    end: bool,
+    chip: u8,
+    revision: Revision
+}
+
+/// Recover the published source in pages that fit a Runner reply. Each read is
+/// fenced by the generation so a replacement cannot splice two sources.
+pub fn read_source(mut tx: store.Tx, t: Tables, caller: runner.Caller, take page: Page) -> Result[
+    Option[Source], Error] {
+    if caller.issuer != WRITER {
+        return Error(Forbidden)
+    }
+    let Some(record) = store.fetch(tx, t.deployed, page.owner) ?=> |_| Store else {
+        return Ok(None)
+    }
+    let bytes_in = string.as_bytes(record.design.source)
+    if record.generation != page.generation || page.offset > list.len(bytes_in) {
+        return Ok(None)
+    }
+    let stop = order.min(list.len(bytes_in), page.offset + 4096u64)
+    let mut chunk: Bytes = list.with_capacity(stop - page.offset)
+    for i in page.offset .. stop {
+        list.push(mut chunk, bytes_in[i])
+    }
+    Ok(Some(Source(bytes_in: take chunk, end: stop == list.len(bytes_in), chip: record.design.chip,
+        revision: clone(record.design.revision))))
+}

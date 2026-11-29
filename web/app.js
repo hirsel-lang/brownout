@@ -43,8 +43,8 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* storage is blocked: the value lasts this page */ } },
 };
 function newToken() {
-  const bytes = crypto.getRandomValues(new Uint8Array(12));
-  return 'br_' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 let playerToken = store.get(TOKEN_KEY);
 if (!playerToken || wire.cleanToken(playerToken) !== playerToken) { playerToken = newToken(); store.set(TOKEN_KEY, playerToken); }

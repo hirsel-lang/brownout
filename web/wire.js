@@ -35,15 +35,13 @@ export const ping = () => new Uint8Array([PING]);
 export const despawn = () => new Uint8Array([DESPAWN]);
 export const floor = (count) => new Uint8Array([FLOOR, Math.max(0, Math.min(255, Math.round(Number(count) || 0)))]);
 
-// A player token is 8..64 ASCII letters, digits, dashes and underscores. Any
-// other character is dropped and the rest cut to 64; null if under 8 remain.
+// MCP represents the directory's 32-byte credential in hexadecimal.
 export function cleanToken(str) {
-  const t = String(str ?? '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
-  return t.length >= 8 ? t : null;
+  return typeof str === 'string' && /^[0-9a-f]{64}$/.test(str) ? str : null;
 }
 export function token(str) {
   const t = cleanToken(str);
-  if (t === null) throw new RangeError('token: needs 8 to 64 characters of A-Z a-z 0-9 - _');
+  if (t === null) throw new RangeError('token requires 64 hexadecimal digits');
   const out = new Uint8Array(2 + t.length);
   out[0] = TOKEN; out[1] = t.length;
   for (let i = 0; i < t.length; i++) out[2 + i] = t.charCodeAt(i);

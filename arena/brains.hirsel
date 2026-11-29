@@ -12,10 +12,13 @@ pub const GREMLIN_LOOP: u8 = 6
 pub const GREMLIN_DIV: u8 = 7
 pub const GREMLIN_OOM: u8 = 8
 
+pub const CUSTOM: u8 = 10
+
 pub const AXE: u8 = 9
 
 pub type Mem: codec + send =
     Idle
+    | Custom(Option[Bytes])
     | Wedge(wedge.brain.Memory)
     | Flipper(flipper.brain.Memory)
     | Drum(drum.brain.Memory)
@@ -48,7 +51,8 @@ pub fn by_name(name: String) -> Option[u8] {
 }
 
 pub fn boot(brain: u8) -> Mem {
-    if brain == WEDGE { Wedge(wedge.brain.boot()) }
+    if brain == CUSTOM { Custom(None) }
+    else if brain == WEDGE { Wedge(wedge.brain.boot()) }
     else if brain == FLIPPER { Flipper(flipper.brain.boot()) }
     else if brain == DRUM { Drum(drum.brain.boot()) }
     else if brain == BAR { Bar(bar.brain.boot()) }
@@ -101,6 +105,7 @@ fn faulted(f: (u8, u64)) -> Outcome {
 /// was and returns the idle command.
 pub fn run(mut mem: Mem, p: botapi.abi.Pilot, s: botapi.abi.Sense, steps: u64, cap: u64) -> Outcome {
     match mem {
+        Custom(_) => fail("custom ECU has no admitted entry"),
         Idle => Outcome(cmd: botapi.abi.idle(), fault: OK, site: 0),
         Wedge(m) => {
             let r = bound bytes cap { bound steps steps { isolate(fn() -> (botapi.abi.Cmd, wedge.brain.Memory) { wedge.brain.tick(p, s, m) }) } }
@@ -145,4 +150,24 @@ pub fn run(mut mem: Mem, p: botapi.abi.Pilot, s: botapi.abi.Sense, steps: u64, c
 pub fn memory_fits() -> bool {
     bytes[wedge.brain.Memory] <= 1024 && bytes[flipper.brain.Memory] <= 1024 && bytes[drum.brain.Memory] <= 1024
         && bytes[bar.brain.Memory] <= 1024 && bytes[axe.brain.Memory] <= 1024 && bytes[plow.brain.Memory] <= 1024
+}
+
+/// The caller commits Memory only after the admitted entry returns a bounded encoding.
+pub fn custom(entry: CodeSlot[botapi.abi.Entry], mut mem: Mem, pilot: botapi.abi.Pilot,
+    sense: botapi.abi.Sense, cap: u64) -> Outcome {
+    let mut memory: Option[Bytes] = {
+        let Custom(saved) = view mem else { fail("custom ECU requires encoded Memory") }
+        clone(saved)
+    }
+    match code.run_step(entry, mut memory, botapi.abi.Input(pilot, sense), cap, sense.steps) {
+        Ok(Advanced(cmd)) => {
+            mem = Custom(take memory)
+            Outcome(cmd, fault: OK, site: 0u64)
+        },
+        Ok(TooLarge) => faulted((CAPACITY, 0u64)),
+        Error(Failed(causes)) => faulted(first(causes)),
+        Error(Compute(_)) => faulted((OUT_OF_TIME, 0u64)),
+        Error(Memory(_)) => faulted((CAPACITY, 0u64)),
+        Error(Dispatch(_)) => fail("published ECU slot is empty"),
+    }
 }

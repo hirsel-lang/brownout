@@ -7,34 +7,40 @@ source = "toolchain"
 edges = ["std@1"]
 
 [[package]]
-id = "local/arena@1"
-version = "1.0.0"
-source = "member:arena"
-edges = ["local/axe@1", "local/bar@1", "local/botapi@1", "local/directory@1", "local/drum@1", "local/flipper@1", "local/gremlin_div@1", "local/gremlin_loop@1", "local/gremlin_oom@1", "local/plow@1", "local/wedge@1", "runner@1", "std@1", "store@1"]
-
-[[package]]
-id = "local/axe@1"
-version = "1.0.0"
-source = "member:bots/axe"
-edges = ["local/botapi@1"]
-
-[[package]]
-id = "local/bar@1"
-version = "1.0.0"
-source = "member:bots/bar"
-edges = ["local/botapi@1"]
-
-[[package]]
-id = "local/botapi@1"
+id = "github.com/hirsel-lang/brownout_botapi@1"
 version = "1.0.0"
 source = "member:botapi"
 edges = []
 
 [[package]]
+id = "github.com/hirsel-lang/brownout_ecu@1"
+version = "1.0.0"
+source = "member:ecu"
+edges = ["github.com/hirsel-lang/brownout_botapi@1", "std@1"]
+
+[[package]]
+id = "local/arena@1"
+version = "1.0.0"
+source = "member:arena"
+edges = ["github.com/hirsel-lang/brownout_botapi@1", "local/axe@1", "local/bar@1", "local/directory@1", "local/drum@1", "local/flipper@1", "local/gremlin_div@1", "local/gremlin_loop@1", "local/gremlin_oom@1", "local/plow@1", "local/wedge@1", "runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "local/axe@1"
+version = "1.0.0"
+source = "member:bots/axe"
+edges = ["github.com/hirsel-lang/brownout_botapi@1"]
+
+[[package]]
+id = "local/bar@1"
+version = "1.0.0"
+source = "member:bots/bar"
+edges = ["github.com/hirsel-lang/brownout_botapi@1"]
+
+[[package]]
 id = "local/brownout@1"
 version = "1.0.0"
 source = "member:."
-edges = ["cli@1", "local/arena@1", "std@1"]
+edges = ["cli@1", "local/arena@1", "local/workshop@1", "std@1"]
 
 [[package]]
 id = "local/directory@1"
@@ -46,49 +52,60 @@ edges = ["runner@1", "std@1", "store@1"]
 id = "local/drum@1"
 version = "1.0.0"
 source = "member:bots/drum"
-edges = ["local/botapi@1"]
+edges = ["github.com/hirsel-lang/brownout_botapi@1"]
 
 [[package]]
 id = "local/flipper@1"
 version = "1.0.0"
 source = "member:bots/flipper"
-edges = ["local/botapi@1"]
+edges = ["github.com/hirsel-lang/brownout_botapi@1"]
 
 [[package]]
 id = "local/gremlin_div@1"
 version = "1.0.0"
 source = "member:bots/gremlin_div"
-edges = ["local/botapi@1"]
+edges = ["github.com/hirsel-lang/brownout_botapi@1"]
 
 [[package]]
 id = "local/gremlin_loop@1"
 version = "1.0.0"
 source = "member:bots/gremlin_loop"
-edges = ["local/botapi@1"]
+edges = ["github.com/hirsel-lang/brownout_botapi@1"]
 
 [[package]]
 id = "local/gremlin_oom@1"
 version = "1.0.0"
 source = "member:bots/gremlin_oom"
-edges = ["local/botapi@1"]
+edges = ["github.com/hirsel-lang/brownout_botapi@1"]
 
 [[package]]
 id = "local/lobby@1"
 version = "1.0.0"
 source = "member:lobby"
-edges = ["local/directory@1", "runner@1", "std@1", "store@1"]
+edges = ["local/arena@1", "local/directory@1", "local/workshop@1", "mcp@1", "runner@1", "std@1", "store@1"]
 
 [[package]]
 id = "local/plow@1"
 version = "1.0.0"
 source = "member:bots/plow"
-edges = ["local/botapi@1"]
+edges = ["github.com/hirsel-lang/brownout_botapi@1"]
 
 [[package]]
 id = "local/wedge@1"
 version = "1.0.0"
 source = "member:bots/wedge"
-edges = ["local/botapi@1"]
+edges = ["github.com/hirsel-lang/brownout_botapi@1"]
+
+[[package]]
+id = "local/workshop@1"
+version = "1.0.0"
+source = "member:workshop"
+edges = ["github.com/hirsel-lang/brownout_botapi@1", "local/arena@1", "local/directory@1", "runner@1", "std@1", "store@1"]
+
+[[package]]
+id = "mcp@1"
+source = "toolchain"
+edges = ["std@1"]
 
 [[package]]
 id = "runner@1"

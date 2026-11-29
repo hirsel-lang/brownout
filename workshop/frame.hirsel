@@ -1,0 +1,61 @@
+pub type Sense: codec + send {
+    tick: u64,
+    steps: u64,
+    upside_down: bool,
+    airborne: bool,
+    on_pad: bool,
+    browned: bool,
+    speed: f64,
+    yaw_rate: f64,
+    tilt: f64,
+    rim_bearing: f64,
+    rim_range: f64,
+    pad_bearing: f64,
+    pad_range: f64,
+    radar_n: u64,
+    parts: List[f64],
+    ready: List[f64],
+    radar: List[botapi.abi.Contact],
+}
+
+pub fn sense(s: Sense) -> Option[botapi.abi.Sense] {
+    if s.radar_n > 8 || list.len(s.parts) != 24 || list.len(s.ready) != 8 || list.len(s.radar) !=
+        8 {
+        return None
+    }
+    let empty = botapi.abi.Contact(bearing: 0.0, range: 0.0, closing: 0.0, mass: 0.0)
+    let mut parts: Inline[f64, 24] =[0.0; 24]
+    for i in 0u64 .. 24 {
+        parts[i] = s.parts[i]
+    }
+    let mut ready: Inline[f64, 8] =[0.0; 8]
+    for i in 0u64 .. 8 {
+        ready[i] = s.ready[i]
+    }
+    let mut radar: Inline[botapi.abi.Contact, 8] =[empty; 8]
+    for i in 0u64 .. 8 {
+        radar[i] = s.radar[i]
+    }
+    Some(botapi.abi.Sense(tick: s.tick, steps: s.steps, upside_down: s.upside_down,
+        airborne: s.airborne, on_pad: s.on_pad, browned: s.browned, speed: s.speed,
+        yaw_rate: s.yaw_rate, tilt: s.tilt, rim_bearing: s.rim_bearing, rim_range: s.rim_range,
+        pad_bearing: s.pad_bearing, pad_range: s.pad_range, parts, ready, radar,
+        radar_n: s.radar_n))
+}
+
+pub type Command: codec + send {
+    left: f64,
+    right: f64,
+    fire: List[bool],
+    spin: List[f64]
+}
+
+pub fn command(cmd: botapi.abi.Cmd) -> Command {
+    let mut fire: List[bool] = list.with_capacity(8u64)
+    let mut spin: List[f64] = list.with_capacity(8u64)
+    for i in 0u64 .. 8 {
+        list.push(mut fire, cmd.fire[i]);
+        list.push(mut spin, cmd.spin[i])
+    }
+    Command(left: cmd.left, right: cmd.right, fire: take fire, spin: take spin)
+}

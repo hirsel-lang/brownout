@@ -1,6 +1,6 @@
 // The checker runs on the host. Keep its own stack bounded by using explicit
 // stacks for both delimiter matching and call-graph traversal.
-const MAX_SOURCE: u64 = 32768
+pub const MAX_SOURCE: u64 = 32768
 
 fn letter(c: u8) -> bool {
     (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'

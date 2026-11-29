@@ -625,7 +625,7 @@ fn bearing(m: vec.M3, dx: f64, dy: f64) -> f64 {
 
 fn no_contact() -> botapi.abi.Contact { botapi.abi.Contact(bearing: 0.0, range: 0.0, closing: 0.0, mass: 0.0) }
 
-fn sense(w: World, i: u64, steps: u64) -> botapi.abi.Sense {
+pub fn sense(w: World, i: u64, steps: u64) -> botapi.abi.Sense {
     let b = view w.bots[i]
     let d: u64 = int.widen(b.design)
     let r = float.sqrt(b.p.x * b.p.x + b.p.y * b.p.y)
@@ -697,7 +697,9 @@ fn tidy(c: botapi.abi.Cmd) -> botapi.abi.Cmd {
 }
 
 /// Runs every due ECU. Brains tick at 30 Hz, half the bots on each arena tick.
-fn think(mut w: World) {
+pub type CustomTick = scoped[view] fn(u64, mut brains.Mem, botapi.abi.Pilot, botapi.abi.Sense, u64) -> brains.Outcome
+
+fn think(mut w: World, execute: CustomTick) {
     for i in 0 .. MAX_BOTS {
         if !w.bots[i].live { continue }
         if w.bots[i].emp > 0 { w.bots[i].emp -= 1 }
@@ -715,7 +717,11 @@ fn think(mut w: World) {
         w.bots[i].steps = steps
         let s = sense(w, i, steps)
         let pilot = w.bots[i].pilot
-        let out = brains.run(mut w.mems[i], pilot, s, steps, parts.chip_bytes(chip))
+        let out = if w.bots[i].brain == brains.CUSTOM {
+            execute(int.widen(w.bots[i].design), mut w.mems[i], pilot, s, parts.chip_bytes(chip))
+        } else {
+            brains.run(mut w.mems[i], pilot, s, steps, parts.chip_bytes(chip))
+        }
         w.brain_runs += 1
         if out.fault != brains.OK {
             w.bots[i].stall = STALL_TICKS
@@ -1506,11 +1512,18 @@ pub fn step(mut w: World) {
 
 /// The input owner clears retired scores before applying this frame's commands.
 pub fn advance_frame(mut w: World) {
+    advance_with(mut w, scoped fn(_design: u64, mut _mem: brains.Mem, _pilot: botapi.abi.Pilot,
+        _sense: botapi.abi.Sense, _cap: u64) -> brains.Outcome {
+        fail("custom design missing its workshop generation")
+    })
+}
+
+pub fn advance_with(mut w: World, execute: CustomTick) {
     w.tick += 1
     moat(mut w)
     upkeep(mut w)
     index(mut w)
-    think(mut w)
+    think(mut w, execute)
     let moat_r = w.moat_r
     let table = w.hazards[1]
     let on = w.hazards_on
