@@ -20,7 +20,7 @@ pkg_v1.Package(
         ("place.hirsel", "main"),
     ],
     dependencies: [
-        ("directory", Path(package: "local/directory", major: 1, path: "../directory", authority: [Clock, Dir, Tasks, Random])),
+        ("directory", Path(package: "local/directory", major: 1, path: "../directory", authority: [Dir, Clock, Random])),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),
         ("runner", Toolchain(package: "runner", major: 1, authority: [])),
@@ -40,6 +40,7 @@ pkg_v1.Package(
     program: Some(Program(exports: Some([("replay", Export(role: Replay, function: "replay"))]),
         grants: Some([Dir("data/arena"), Dir("."), Clock, Random, Tasks, Process, Stderr,
             Net(Listen(cidr: "0.0.0.0/0", first_port: 8097, last_port: 8105)),
-            Net(Connect(cidr: "127.0.0.1/32", first_port: 8080, last_port: 8106)),
+            Net(Connect(cidr: "127.0.0.1/32", first_port: 8080, last_port: 8080)),
+            Net(Connect(cidr: "127.0.0.1/32", first_port: 8097, last_port: 8106)),
         ]))),
 )
