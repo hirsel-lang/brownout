@@ -20,6 +20,16 @@ fn asset(path: Bytes) -> Option[std.wsock.Asset] {
     if path == b"/abi.hirsel" {
         return Some(std.wsock.Asset(name: "botapi/abi.hirsel", content_type: "text/plain"))
     }
+    for track in["arena", "workshop"] {
+        let mut route = string.from("/music/")
+        string.push(mut route, track)
+        string.push(mut route, ".ogg")
+        if path == string.as_bytes(route) {
+            let mut file = string.from("web")
+            string.push(mut file, route)
+            return Some(std.wsock.Asset(name: take file, content_type: "audio/ogg"))
+        }
+    }
     for bot in["wedge", "flipper", "drum", "bar", "axe", "plow", "dummy", "gremlin_div",
         "gremlin_loop", "gremlin_oom"] {
         for blueprint in[true, false] {

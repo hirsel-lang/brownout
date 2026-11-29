@@ -465,6 +465,7 @@ async function checkAssets(log) {
     '/', '/app.js', '/wire.js', '/style.css', '/vendor/three.module.min.js',
     '/vendor/three.core.min.js', '/abi.hirsel', '/src/wedge.hirsel',
     '/src/plow.hirsel', '/src/axe.hirsel', '/blueprint/axe.json', '/blueprint/drum.json',
+    ...Object.values(MUSIC),
   ];
   for (const path of paths) {
     const res = await fetch(path);
@@ -475,6 +476,46 @@ async function checkAssets(log) {
   const missing = await fetch('/nope');
   ok(missing.status === 404, `GET /nope should be 404, got ${missing.status}`);
   log('GET /nope -> 404');
+}
+
+// ---------------------------------------------------------------- music
+
+// The two loops app.js plays. Anything else that looks like an audio file in
+// app.js is a leftover.
+const MUSIC = { arena: '/music/arena.ogg', workshop: '/music/workshop.ogg' };
+
+async function checkMusic(log) {
+  const app = await (await fetch('/app.js')).text();
+  const named = [...new Set(app.match(/['"`][^'"`\s]*\.(?:ogg|oga|opus|mp3|wav|m4a|aac|flac)['"`]/g) ?? [])]
+    .map((s) => s.slice(1, -1)).sort();
+  ok(JSON.stringify(named) === JSON.stringify(Object.values(MUSIC).sort()),
+    'app.js must name exactly the two music loops', named);
+  log(`app.js audio paths: ${named.join(', ')}`);
+
+  const ctx = new OfflineAudioContext(2, 48000, 48000);
+  for (const [name, path] of Object.entries(MUSIC)) {
+    const res = await fetch(path);
+    ok(res.status === 200, `GET ${path} -> ${res.status}`);
+    const buffer = await ctx.decodeAudioData(await res.arrayBuffer());
+    ok(buffer.duration > 60 && buffer.numberOfChannels === 2, `${path} decoded to ${buffer.duration} s`);
+
+    const audio = new Audio(path);
+    audio.loop = true;
+    audio.volume = 0.01;
+    await new Promise((resolve, reject) => {
+      audio.oncanplaythrough = resolve;
+      audio.onerror = () => reject(new Error(`${path}: media error ${audio.error?.code}`));
+      setTimeout(() => reject(new Error(`${path}: readyState ${audio.readyState} after 10 s`)), 10000);
+    });
+    await audio.play();
+    const t0 = audio.currentTime;
+    await sleep(1500);
+    const t1 = audio.currentTime;
+    audio.pause();
+    log(`${name}: ${path} decoded ${buffer.duration.toFixed(2)} s, ${buffer.sampleRate} Hz; readyState ${audio.readyState}, currentTime ${t0.toFixed(2)} -> ${t1.toFixed(2)}`);
+    ok(audio.readyState >= HTMLMediaElement.HAVE_ENOUGH_DATA, `${path}: readyState ${audio.readyState}`);
+    ok(t1 - t0 > 1, `${path}: playback did not advance (${t0} -> ${t1})`);
+  }
 }
 
 async function checkArena({ log, openSocket, closeSocket }) {
@@ -542,7 +583,7 @@ async function checkArena({ log, openSocket, closeSocket }) {
   }
 }
 
-export async function runProbe() {
+export async function runProbe(only) {
   const messages = [];
   const log = (message) => messages.push(message);
   const sockets = new Map();
@@ -588,7 +629,9 @@ export async function runProbe() {
   }
 
   async function checks() {
+    if (only === 'music') { await checkMusic(log); return; }
     await checkAssets(log);
+    await checkMusic(log);
     await checkWorkshop({ log, openSocket, closeSocket });
     await checkArena({ log, openSocket, closeSocket });
   }

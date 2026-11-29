@@ -2210,11 +2210,44 @@ function updateBadges(S) {
 
 // ---------------------------------------------------------------- audio
 
-// Everything is synthesised, and everything is a machine: struck plate, vented
-// gas, a grinder's whine, an arc. The context is created on the first gesture.
+// Effects are synthesised, and every one is a machine: struck plate, vented
+// gas, a grinder's whine, an arc. Under them runs one of two music loops: the
+// arena track, or the workshop loop while the custom-bot sheet is open. The
+// context is created on the first gesture, which is what lets either play.
+const MUSIC = { arena: '/music/arena.ogg', workshop: '/music/workshop.ogg' };
+const MUSIC_LEVEL = 0.32;
+
 const sound = (() => {
   let ctx = null, master = null, noise = null, hum = null, muted = false, voices = 0, lastClang = 0;
   const listener = new THREE.Vector3();
+  // Decoded loops, started once and crossfaded, so neither ever restarts or gaps.
+  const music = { scene: 'arena', bus: null, tracks: {} };
+
+  function track(name) {
+    if (music.tracks[name]) return music.tracks[name];
+    const g = ctx.createGain();
+    g.gain.value = 0;
+    g.connect(music.bus);
+    const t = music.tracks[name] = { g, src: null };
+    fetch(MUSIC[name])
+      .then((res) => { if (!res.ok) throw new Error(`${MUSIC[name]}: ${res.status}`); return res.arrayBuffer(); })
+      .then((bytes) => ctx.decodeAudioData(bytes))
+      .then((buffer) => {
+        const src = ctx.createBufferSource();
+        src.buffer = buffer; src.loop = true;
+        src.connect(g); src.start();
+        t.src = src;
+        fade();
+      }, (error) => console.warn('music', error));
+    return t;
+  }
+  function fade() {
+    if (!ctx) return;
+    track(music.scene);
+    for (const [name, t] of Object.entries(music.tracks)) {
+      t.g.gain.setTargetAtTime(name === music.scene && t.src ? 1 : 0, ctx.currentTime, 0.6);
+    }
+  }
 
   function arm() {
     if (ctx) { if (ctx.state === 'suspended') ctx.resume(); return; }
@@ -2243,6 +2276,11 @@ const sound = (() => {
     air.connect(bp).connect(ag).connect(g);
     a.start(); b.start(); air.start();
     hum = { g, lp, a, b, bp, ag };
+    // The music bus feeds the master gain, so mute silences it with the rest.
+    music.bus = ctx.createGain();
+    music.bus.gain.value = MUSIC_LEVEL;
+    music.bus.connect(master);
+    fade();
     label();
   }
 
@@ -2298,6 +2336,8 @@ const sound = (() => {
   return {
     arm, toggle,
     get muted() { return muted; },
+    // 'arena' or 'workshop': which loop is up.
+    scene(name) { music.scene = name; fade(); },
     listen(v) { listener.copy(v); },
     // Plate on plate: a clang over the knock of the blow.
     clang(x, y, z, power) {
@@ -3184,13 +3224,14 @@ $('mcp-regen').addEventListener('click', () => {
 let abiLoaded = false;
 function openModal() {
   $('mcp').hidden = false;
+  sound.scene('workshop');
   release();
   paintMcp();
   if (abiLoaded) return;
   abiLoaded = true;
   fetchText('/abi.hirsel').then((t) => { $('mcp-abi').innerHTML = highlight(t); }, () => { abiLoaded = false; $('mcp-abi').textContent = 'Could not load /abi.hirsel.'; });
 }
-function closeModal() { $('mcp').hidden = true; canvas.focus(); }
+function closeModal() { $('mcp').hidden = true; sound.scene('arena'); canvas.focus(); }
 $('btn-mcp').addEventListener('click', openModal);
 $('mcp-close').addEventListener('click', closeModal);
 $('mcp').addEventListener('pointerdown', (e) => { if (e.target === $('mcp')) closeModal(); });
