@@ -19,7 +19,7 @@ fn seed_debris(mut tx: store.Tx, t: main.Tables, _caller: runner.Caller, take _a
     let mut world = checkpoint.resume(config, saved)
     fill_debris(mut world)
     store.put(mut tx, t.state, 0u8, checkpoint.image(world)) ?=> |_| Store
-    session.write_snapshot(mut tx, t.snapshot, world, config.revision) ?=> |_| Store
+    session.write_snapshot(mut tx, t, world, config.revision) ?=> |_| Store
     Ok(())
 }
 
@@ -80,8 +80,8 @@ fn world_snapshot(world: arena.World, revision: Bytes) -> session.Snapshot {
         bots: take bots, debris: take debris)
 }
 
-fn assert_snapshot(mut client: runner.client.Client, sub: u32, version: u64, world: arena.World,
-    revision: Bytes) -> u64 waits {
+fn assert_snapshot(mut client: runner.client.Client, sub: runner.client.Subscription[session.Frame],
+    version: u64, world: arena.World, revision: Bytes) -> u64 waits {
     let Ok(take observed) = session.published_snapshot(mut client, sub, version, world.tick) else {
         let mut why = string.from("snapshot subscription did not assemble tick ")
         string.push_u64(mut why, world.tick)

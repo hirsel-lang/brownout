@@ -30,7 +30,15 @@ pub type Snapshot: codec + send {
     debris: List[Fragment]
 }
 
-pub type SnapshotRow: codec + send = Frame(u64, Bytes, f64) | Bot(Pose) | Debris(Fragment)
+// The subscription's typed value: which tick and design revision the rows
+// belong to, and the moat radius at that tick.
+pub type Frame: codec + send {
+    tick: u64,
+    revision: Bytes,
+    moat: f64
+}
+
+pub type SnapshotRow: codec + send = Bot(Pose) | Debris(Fragment)
 
 pub fn snapshot_tick(tick: u64) -> bool {
     tick % 3u64 == 0
@@ -46,13 +54,22 @@ pub fn snapshot_slots() -> runner.Slots[main.Tables] {
     take slots
 }
 
-pub fn snapshot_rows(_tx: store.Tx, t: main.Tables, caller: runner.Caller, take _arg: ()) -> Result[
-    runner.Answer[()], Capacity] {
+fn no_frame() -> Frame {
+    Frame(tick: 0u64, revision: list.new(), moat: 0.0)
+}
+
+pub fn snapshot_rows(tx: store.Tx, t: main.Tables, caller: runner.Caller, take _arg: ()) -> Result[
+    runner.Answer[Frame], Capacity] {
     let mut cover = runner.covers()
-    if caller.issuer == main.TICK_OWNER {
-        result.unwrap(runner.cover(mut cover, "snapshot", t.snapshot, Unbounded, Unbounded))
+    if caller.issuer != main.TICK_OWNER {
+        return Ok(runner.Answer(value: no_frame(), covers: take cover))
     }
-    Ok(runner.Answer(value: (), covers: take cover))
+    let frame = match store.fetch(tx, t.frame, 0u8) {
+        Ok(Some(take f)) => take f,
+        _ => no_frame(),
+    }
+    result.unwrap(runner.cover(mut cover, "snapshot", t.snapshot, Unbounded, Unbounded))
+    Ok(runner.Answer(value: take frame, covers: take cover))
 }
 
 fn pose(slot: u64, b: arena.Bot) -> Pose {
@@ -70,12 +87,11 @@ fn fragment(slot: u64, d: arena.Debris) -> Fragment {
 fn read_retired(tx: store.Tx, t: store.Table[u16, SnapshotRow], w: arena.World) -> Result[List[u16],
     store.Error] {
     let mut keys: List[u16] = list.new()
-    let mut rows = store.range(tx, t, Excluded(0u16), Unbounded)?
+    let mut rows = store.range(tx, t, Unbounded, Unbounded)?
     while let Some((key, row)) = store.next_in(tx, mut rows)? {
         let live = match row {
             Bot(p) => w.bots[int.widen(p.slot)].live,
             Debris(d) => w.debris[int.widen(d.slot)].live,
-            Frame(..) => true,
         }
         if !live {
             list.push(mut keys, key)
@@ -84,56 +100,47 @@ fn read_retired(tx: store.Tx, t: store.Table[u16, SnapshotRow], w: arena.World) 
     Ok(take keys)
 }
 
-// Key order is the frame header, bot slots, then debris slots. Runner's client
-// assembles the row image in that order, including deletions of retired slots.
-pub fn write_snapshot(mut tx: store.Tx, t: store.Table[u16, SnapshotRow], w: arena.World,
-    revision: Bytes) -> Result[(), store.Error] {
-    let retired = read_retired(tx, t, w)?
+// Key order is bot slots, then debris slots. Runner's client assembles the row
+// image in that order, including deletions of retired slots.
+pub fn write_snapshot(mut tx: store.Tx, t: main.Tables, w: arena.World, revision: Bytes) -> Result[
+    (), store.Error] {
+    let retired = read_retired(tx, t.snapshot, w)?
     for key in retired {
-        let _ = store.delete(mut tx, t, key)?
+        let _ = store.delete(mut tx, t.snapshot, key)?
     }
-    store.put(mut tx, t, 0u16, Frame(w.tick, clone(revision), w.moat_r))?
+    store.put(mut tx, t.frame, 0u8, Frame(tick: w.tick, revision: clone(revision), moat: w.moat_r))?
     for i in 0u64 .. list.len(w.bots) {
         if w.bots[i].live {
-            store.put(mut tx, t, int.narrow(1u64 + i), Bot(pose(i, w.bots[i])))?
+            store.put(mut tx, t.snapshot, int.narrow(i), Bot(pose(i, w.bots[i])))?
         }
     }
     for i in 0u64 .. list.len(w.debris) {
         if w.debris[i].live {
-            store.put(mut tx, t, int.narrow(1u64 + arena.MAX_BOTS + i), Debris(fragment(i,
+            store.put(mut tx, t.snapshot, int.narrow(arena.MAX_BOTS + i), Debris(fragment(i,
                 w.debris[i])))?
         }
     }
     Ok(())
 }
 
-pub fn published_snapshot(mut client: runner.client.Client, sub: u32, version: u64, tick: u64) ->
-    Result[Snapshot, runner.client.CallError] waits {
+pub fn published_snapshot(mut client: runner.client.Client, sub: runner.client.Subscription[Frame],
+    version: u64, tick: u64) -> Result[Snapshot, runner.client.CallError] waits {
     let seen = runner.client.seen_at(mut client, sub, version, 5000u64)?
-    let codec: std.codec.Codec[SnapshotRow] = std.codec.of()
-    let Some(first) = list.get(seen.rows, 0u64) else {
-        return Error(Protocol("missing arena frame"))
-    }
-    let Some(header) = view first.value else {
-        return Error(Protocol("missing arena frame header"))
-    }
-    let Frame(at, take revision, moat) = std.codec.decode(codec, header) ?=> Decode else {
-        return Error(Protocol("invalid arena frame header"))
-    }
-    if at != tick {
+    if seen.value.tick != tick {
         return Error(Protocol("arena frame tick differs from advance"))
     }
+    let codec: std.codec.Codec[SnapshotRow] = std.codec.of()
     let mut bots: List[Pose] = list.new()
     let mut debris: List[Fragment] = list.new()
-    for i in 1u64 .. list.len(seen.rows) {
-        let Some(raw) = view seen.rows[i].value else {
+    for row in seen.rows {
+        let Some(raw) = view row.value else {
             return Error(Protocol("missing arena snapshot row"))
         }
         match std.codec.decode(codec, raw) ?=> Decode {
             Bot(take p) => list.push(mut bots, take p),
             Debris(take d) => list.push(mut debris, take d),
-            Frame(..) => return Error(Protocol("duplicate arena frame header")),
         }
     }
-    Ok(Snapshot(tick: at, revision: take revision, moat, bots: take bots, debris: take debris))
+    let Frame(take revision, moat, ..) = take seen.value
+    Ok(Snapshot(tick, revision: take revision, moat, bots: take bots, debris: take debris))
 }

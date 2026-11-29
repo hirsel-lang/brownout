@@ -32,6 +32,7 @@ pub type Report: codec + send {
 pub type Tables: shareable + send {
     config: store.Table[u8, checkpoint.Config],
     state: store.Table[u8, checkpoint.Image],
+    frame: store.Table[u8, session.Frame],
     snapshot: store.Table[u16, session.SnapshotRow],
     pilots: store.Table[Bytes, u32],
     owners: store.Table[u32, Bytes],
@@ -60,9 +61,11 @@ pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
     let latest = store.declare_table(mut d, "latest_report_by_pilot", std.codec.key_u32(), std.codec.of_u32())?
     let reports = store.declare_table(mut d, "scores_faults", std.codec.key_u32(),
         (std.codec.of() : std.codec.Codec[Report]))?
+    let frame: store.Table[u8, session.Frame] = singleton(mut d, "render_frame", std.codec.of())?
     let snapshot = store.declare_table(mut d, "render_snapshot", std.codec.key_u16(),
         (std.codec.of() : std.codec.Codec[session.SnapshotRow]))?
-    Ok(Tables(config: take config, state: take state, snapshot: store.finish(mut d, take snapshot)?,
+    Ok(Tables(config: take config, state: take state, frame: take frame, snapshot: store.finish(mut d,
+        take snapshot)?,
         pilots: store.finish(mut d, take pilots)?, owners: store.finish(mut d, take owners)?,
         ecus: store.finish(mut d, take ecus)?, pending: take pending, reports: store.finish(mut d,
         take reports)?, latest_by_pilot: store.finish(mut d, take latest)?))
@@ -90,7 +93,7 @@ pub fn boot(mut tx: store.Tx, t: Tables, caller: runner.Caller, take config: che
     let w = checkpoint.initial(config)
     store.put(mut tx, t.config, 0u8, config) ?=> |_| Store
     store.put(mut tx, t.state, 0u8, checkpoint.image(w)) ?=> |_| Store
-    session.write_snapshot(mut tx, t.snapshot, w, config.revision) ?=> |_| Store
+    session.write_snapshot(mut tx, t, w, config.revision) ?=> |_| Store
     store.put(mut tx, t.pending, 0u8, Queue(next_pilot: 1u32, items: list.new())) ?=> |_| Store
     Ok(0u64)
 }
@@ -361,7 +364,7 @@ pub fn advance(mut tx: store.Tx, t: Tables, caller: runner.Caller, take request:
     }
     store.put(mut tx, t.state, 0u8, checkpoint.image(w)) ?=> |_| Store
     if session.snapshot_tick(at) {
-        session.write_snapshot(mut tx, t.snapshot, w, config.revision) ?=> |_| Store
+        session.write_snapshot(mut tx, t, w, config.revision) ?=> |_| Store
     }
     // Inputs appended while the workshop ran belong to the next frame.
     let mut pending: List[Ordered] = list.with_capacity(list.len(queue.items) - request.inputs)
