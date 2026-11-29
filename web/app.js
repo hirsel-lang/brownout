@@ -5,9 +5,22 @@
 // that +Z is up, so wire positions and (w,x,y,z) quaternions are used as sent.
 
 import * as THREE from '/vendor/three.module.min.js';
-import * as wire from './wire.js';
+import { Client as LobbyClient } from '/sdk/lobby/client/live.js';
+import { MemoryStorage as LobbyMemory } from '/sdk/lobby/client/memory.js';
+import * as lobbySdk from '/sdk/lobby/entries.js';
+import { Client as ArenaClient } from '/sdk/arena/client/live.js';
+import { MemoryStorage as ArenaMemory } from '/sdk/arena/client/memory.js';
+import { signals } from '/sdk/arena/client/signals.js';
+import * as arenaSdk from '/sdk/arena/entries.js';
 
-const { KIND, FLAG, EV, NOBODY } = wire;
+// Arena vocabulary, matching arena/parts.hirsel and arena/physics.hirsel.
+const NOBODY = 0xffff;
+const EV = { HIT: 1, SHEAR: 2, FAULT: 3, KILL: 4, FIRE: 5, EMP: 6, HAZARD: 7, SPAWN: 8, PICKUP: 9, UNTANGLE: 10 };
+const WHY = ['destroyed', 'ring-out', 'turtled', 'glitch', 'withdrawn'];
+const FAULTS = ['ok', 'OutOfTime', 'Capacity', 'Division', 'Overflow', 'Bounds', 'Unwrap', 'Fail', 'Cancelled', 'Stack'];
+const KIND = { CORE: 0, LIGHT: 1, WEDGE: 2, HEAVY: 3, WHEEL: 4, RAM: 5, FLIPPER: 6, EMP: 7, DRUM: 8, BAR: 9, RADAR: 10, AXE: 11, SCRAP: 255 };
+const KIND_NAMES = ['Core', 'LightFrame', 'Wedge', 'HeavySteel', 'GripWheel', 'Ram', 'Flipper', 'EmpPulse', 'VerticalDrum', 'HorizontalBar', 'Radar', 'Axe'];
+const FLAG = { HUMAN: 1, AUTO: 2, STALLED: 4, BROWNED: 8, ON_PAD: 16, EMP: 32, ZAP: 64, TURTLE: 128 };
 const TAU = Math.PI * 2;
 const DELAY_TICKS = 6;         // render 100 ms behind the newest snapshot
 const CLIP_SNAPS = 160;        // 8 s of 20 Hz snapshots
@@ -31,12 +44,11 @@ const me = { slot: NOBODY, auto: false, ecu: null, ecuSlot: NOBODY, asked: -1, l
 const sel = { slot: NOBODY, serial: -1 };
 const spec = { slot: -1, since: 0 };
 let clip = null;                            // the replay in progress, or null
-let ws = null;
 let frameNo = 0;
 let fxClock = 0;                            // seconds of effect time (slows in replay)
 
 // The player's MCP bearer token: made once, kept in this browser, and sent on
-// the socket so a deploy by the player's agent is announced in this tab.
+// the Runner sessions so a deploy by the player's agent is announced in this tab.
 const TOKEN_KEY = 'brownout_token', CUSTOM_KEY = 'brownout_custom';
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
@@ -47,11 +59,11 @@ function newToken() {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 let playerToken = store.get(TOKEN_KEY);
-if (!playerToken || wire.cleanToken(playerToken) !== playerToken) { playerToken = newToken(); store.set(TOKEN_KEY, playerToken); }
+if (!playerToken || !/^[0-9a-f]{64}$/.test(playerToken)) { playerToken = newToken(); store.set(TOKEN_KEY, playerToken); }
 const mcpUrl = () => `${location.origin}/mcp?token=${playerToken}`;
 
-// The design this player's agent deployed, from a Ready frame.
-const custom = { id: -1, name: '', freshAt: -1e9, announce: '' };
+// The design this player's agent deployed, remembered in this browser.
+const custom = { id: -1, name: '', freshAt: -1e9 };
 const isCustom = (d) => d.id >= W.premades;
 const myDesign = () => (W && custom.id >= W.premades ? W.designs[custom.id] : undefined);
 
@@ -1993,7 +2005,7 @@ function fireEvents(S) {
         flash(x, y, zk, 0xff6a1a, 520, 0.5);
         sound.boom(x, y, z);
         const mine = e.a === me.slot || (me.lost && e.a === me.lost.slot && performance.now() - me.lost.at < 4000);
-        if (!clip && mine) { toast(e.v === 4 ? 'WITHDRAWN' : 'WRECKED', e.v === 4 ? '' : wire.WHY[e.v] || ''); me.lost = null; }   // slots are reused at once
+        if (!clip && mine) { toast(e.v === 4 ? 'WITHDRAWN' : 'WRECKED', e.v === 4 ? '' : WHY[e.v] || ''); me.lost = null; }   // slots are reused at once
         else if (!clip && e.b === me.slot && e.b !== NOBODY) toast('KILL', (W.designs[pose.design[e.a]] || {}).name || '');
         break;
       }
@@ -2188,7 +2200,7 @@ function updateBadges(S) {
     proj.set(pose.x[slot], pose.y[slot], pose.z[slot] + 1.55).project(camera);
     if (proj.z < -1 || proj.z > 1 || Math.abs(proj.x) > 1.05 || Math.abs(proj.y) > 1.05) continue;
     let text, cls, rank;
-    if (fault) { text = `ECU FAULT: ${wire.FAULTS[fault] || fault}`; cls = 'badge fault'; rank = 0; }
+    if (fault) { text = `ECU FAULT: ${FAULTS[fault] || fault}`; cls = 'badge fault'; rank = 0; }
     else {
       const tag = human || mine ? ((flags & FLAG.AUTO) ? '[AUTO]' : '[PILOT]') : (flags & FLAG.AUTO) ? '[AUTO]' : '';
       text = `${slot === top ? '♛ ' : ''}${tag}${picked || mine ? ' ' + W.designs[pose.design[slot]].name : ''}`.trim();
@@ -2446,7 +2458,77 @@ function updateHum() {
 
 // ---------------------------------------------------------------- network
 
-function send(bytes) { if (ws && ws.readyState === WebSocket.OPEN) ws.send(bytes); }
+// Two Runner sessions through the clients `hirsel sdk ts` generates: the
+// lobby admits this player to an arena, and that arena's watch-only Room
+// carries a snapshot every third tick. The SDK owns the socket, handshake,
+// credential binding and reconnects.
+
+const tokenBytes = () => Uint8Array.from(playerToken.match(/../g), (h) => parseInt(h, 16));
+const arenaRef = { id: 0n, port: 0 };
+const net = { lobby: null, arena: null, room: null, layout: null, generation: 0, pilot: 0 };
+const ERR = { DENIED: 'Denied', FULL: 'Full', INVALID: 'Invalid', UNAVAILABLE: 'Unavailable' };
+
+function sessionUrl(port) {
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  return `${scheme}://${location.hostname}${port ? `:${port}` : location.port ? `:${location.port}` : ''}/hirsel`;
+}
+
+async function openSession(sdk, Client, MemoryStorage, port) {
+  const client = await Client.open({
+    url: sessionUrl(port), identity: sdk.identity, kinds: sdk.kind, wants: sdk.want,
+    storage: new MemoryStorage(), credential: async () => tokenBytes(),
+    onState: (state) => { if (state === 'Backoff' || state === 'Connecting') linkText('link lost · reconnecting'); else if (state === 'Ready') linkText(''); },
+  });
+  await client.whenReady();                 // calls before Ready are refused
+  return { client, api: sdk.bind(client) };
+}
+
+function linkText(text) { if (!roomState.rejected) $('link').textContent = text; }
+
+// Returned(Ok(v)) gives v; anything else throws a Refusal tag or the outcome.
+function settled(outcome) {
+  if (outcome.tag !== 'Returned') throw new Error(outcome.value?.tag ?? outcome.tag);
+  if (outcome.value.tag !== 'Ok') throw Object.assign(new Error(outcome.value.value?.tag ?? 'Refused'), { reason: outcome.value.value?.tag });
+  return outcome.value.value;
+}
+
+async function lobby() {
+  if (!net.lobby) net.lobby = openSession(lobbySdk, LobbyClient, LobbyMemory, 0);
+  return (await net.lobby).api;
+}
+
+function act(action) {
+  if (!net.arena || clip) return;
+  const generation = net.generation;
+  net.arena.then(({ api }) => api.call.main.input({ arena_id: arenaRef.id, action })).then((outcome) => {
+    if (generation !== net.generation) return;
+    const pilot = settled(outcome);
+    if (pilot !== net.pilot) { net.pilot = pilot; findOwn(); }
+  }).catch((err) => console.warn('brownout: input', err.message));
+}
+
+// Pose and Fragment carry centimetres and Q15-ish quaternions; the renderer
+// draws metres. The arena publishes poses only, so the derived fields hold.
+function toSnapshot(m) {
+  const bots = m.bots.map((p) => {
+    const x = p.x / 100, y = p.y / 100, z = p.z / 100;
+    const onPad = W && x * x + y * y < W.padR * W.padR && z > W.padH * 0.5;
+    return {
+      slot: p.slot, design: p.design, serial: p.serial, pilot: p.pilot, mask: p.mask, score: p.score,
+      flags: (p.pilot ? FLAG.HUMAN : 0) | (onPad ? FLAG.ON_PAD : 0),
+      x, y, z, qw: p.qw / 32000, qx: p.qx / 32000, qy: p.qy / 32000, qz: p.qz / 32000,
+      spin: 0, act: 0, hp: 1, fault: 0, kills: 0,
+    };
+  });
+  const debris = m.debris.map((f) => ({ kind: f.kind, hue: f.hue, x: f.x / 100, y: f.y / 100, z: f.z / 100, turn: (f.slot * 2.399) % TAU }));
+  let parts = debris.length;
+  for (const b of bots) for (let k = b.mask; k; k &= k - 1) parts++;
+  const tick = Number(m.tick);
+  const hz = rate.at === null ? 60 : clamp((tick - rate.tick) / Math.max(1e-3, (performance.now() - rate.at) / 1000), 0, 999);
+  rate.tick = tick; rate.at = performance.now();
+  return { tick, moatR: m.moat, phases: [0, 0, 0, 0], live: bots.length, parts, hz, bots, debris, events: [], hottest: NOBODY };
+}
+const rate = { tick: 0, at: null };
 
 function onSnapshot(s) {
   s.bySlot = new Int16Array(256).fill(-1);
@@ -2459,6 +2541,30 @@ function onSnapshot(s) {
   const want = s.tick - performance.now() * 0.06;
   if (live.offset === null || Math.abs(want - live.offset) > 24) live.offset = want;
   else live.offset += (want - live.offset) * 0.08;
+  findOwn();
+}
+
+// The bot this player drives is the pose with the pilot number its inputs returned.
+function findOwn() {
+  const s = live.buf[live.buf.length - 1];
+  let slot = NOBODY;
+  if (s && net.pilot) for (const b of s.bots) if (b.pilot === net.pilot) { slot = b.slot; break; }
+  if (slot !== me.slot) onOwn(slot);
+  me.ecu = inspected(s);
+}
+
+// The inspector reads the selected or driven bot's pose and design.
+function inspected(s) {
+  const slot = sel.slot !== NOBODY ? sel.slot : me.slot;
+  me.ecuSlot = slot;
+  const i = s && slot !== NOBODY ? s.bySlot[slot] : -1;
+  if (i < 0 || !W) return null;
+  const b = s.bots[i], d = W.designs[b.design];
+  if (!d) return null;
+  return {
+    design: b.design, chip: d.chip, steps: d.steps, fault: 0, site: 0, faults: 0, faultAge: 65535,
+    score: b.score, kills: 0, stall: 0, speed: 0, parts: d.parts.map((_, k) => ((b.mask >>> k) & 1 ? 1 : 0)),
+  };
 }
 
 const ROOM_PASS_PREFIX = 'brownout.room.pw.';
@@ -2483,7 +2589,6 @@ const roomState = {
   code: '',
   name: 'Public Arena',
   isPrivate: false,
-  locked: false,
   canSetFloor: false,
   hazards: true,
   floor: -1,
@@ -2491,8 +2596,6 @@ const roomState = {
   rejected: false,
 };
 roomState.passcode = roomState.targetCode ? sessionStore.get(ROOM_PASS_PREFIX + roomState.targetCode) : '';
-
-let reconnectTimer = 0;
 
 function switchArena(code, passcode = '') {
   const clean = String(code ?? '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16);
@@ -2503,75 +2606,70 @@ function switchArena(code, passcode = '') {
   if (clean && passcode) sessionStore.set(ROOM_PASS_PREFIX + clean, passcode);
   setUrlArena(clean);
   $('join-modal').hidden = true;
-  clearTimeout(reconnectTimer);
-  if (ws) {
-    const old = ws;
-    ws = null;
-    old.onclose = null;
-    old.onerror = null;
-    old.onmessage = null;
-    old.close();
-  }
-  me.slot = NOBODY; me.ecu = null;
-  live.buf.length = 0; live.fired = -1; live.offset = null;
-  held.clear(); mouseBits = 0;
   connect();
 }
 
-function connect() {
-  clearTimeout(reconnectTimer);
-  roomState.rejected = false;
-  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-  const sock = new WebSocket(`${scheme}://${location.host}/hirsel`, wire.SUBPROTOCOL);
-  ws = sock;
-  sock.binaryType = 'arraybuffer';
-  $('link').textContent = roomState.targetCode ? `joining arena ${roomState.targetCode}…` : 'connecting…';
-  sock.onopen = () => {
-    if (ws !== sock) return;
-    sock.send(wire.hello(roomState.targetCode, roomState.passcode));
-    $('link').textContent = '';
-    if (sel.slot !== NOBODY) sock.send(wire.select(sel.slot));
-  };
-  sock.onmessage = (ev) => {
-    if (ws !== sock || !(ev.data instanceof ArrayBuffer)) return;
-    try {
-      const k = wire.kind(ev.data);
-      if (k === wire.SNAPSHOT) onSnapshot(wire.snapshot(ev.data));
-      else if (k === wire.OWN) onOwn(wire.own(ev.data));
-      else if (k === wire.WELCOME) onWelcome(wire.welcome(ev.data));
-      else if (k === wire.DESIGN) onDesign(wire.design(ev.data));
-      else if (k === wire.READY) onReady(wire.ready(ev.data));
-      else if (k === wire.ARENA_INFO) onArenaInfo(wire.arenaInfo(ev.data));
-      else if (k === wire.ARENA_ERR) onArenaErr(wire.arenaErr(ev.data));
-    } catch (err) {
-      console.error('brownout: bad frame', err);
-    }
-  };
-  sock.onclose = () => {
-    if (ws !== sock) return;
-    me.slot = NOBODY; me.ecu = null;
-    held.clear(); mouseBits = 0;
-    if (roomState.rejected) {
-      $('link').textContent = '';
-      return;
-    }
-    $('link').textContent = 'link lost · reconnecting';
-    reconnectTimer = setTimeout(connect, 1500);
-  };
-  sock.onerror = () => {};
+function leaveArena() {
+  net.generation++;
+  const arena = net.arena;
+  net.arena = null; net.room = null; net.layout = null; net.pilot = 0;
+  if (arena) arena.then(({ client }) => client.close(), () => {});
+  onOwn(NOBODY); me.ecu = null;
+  live.buf.length = 0; live.fired = -1; live.offset = null; rate.at = null;
+  held.clear(); mouseBits = 0;
 }
 
-function onWelcome(w) {
-  // The token follows every Welcome, so a reconnect is associated again.
-  send(wire.token(playerToken));
-  if (W) {
-    // A reconnect, perhaps to a restarted server: same arena, fresh ticks,
-    // and whichever custom designs it holds now.
-    live.buf.length = 0; live.fired = -1; live.offset = null;
-    W.designs = w.designs; W.premades = w.premades;
-  } else {
-    W = w;
+async function connect() {
+  leaveArena();
+  const generation = net.generation;
+  linkText(roomState.targetCode ? `joining arena ${roomState.targetCode}…` : 'connecting…');
+  let seat;
+  try {
+    seat = settled(await (await lobby()).call.arenas.lookup({ code: roomState.targetCode, passcode: roomState.passcode }));
+  } catch (err) {
+    if (generation !== net.generation) return;
+    if (err.reason) { onArenaErr(err.reason); return; }
+    linkText('lobby unavailable · retrying');
+    setTimeout(() => { if (generation === net.generation) connect(); }, 1500);
+    return;
   }
+  if (generation !== net.generation) return;
+  onArenaInfo(seat);
+  arenaRef.id = seat.arena.id; arenaRef.port = seat.arena.port;
+  net.arena = openSession(arenaSdk, ArenaClient, ArenaMemory, seat.arena.port);
+  let session;
+  try { session = await net.arena; } catch (err) {
+    if (generation !== net.generation) return;
+    console.warn('brownout: arena', err.message);
+    net.arena = null;
+    linkText('arena unavailable · retrying');
+    setTimeout(() => { if (generation === net.generation) connect(); }, 1500);
+    return;
+  }
+  if (generation !== net.generation) return;
+  const { client, api } = session;
+  linkText('');
+  net.layout = api.subscribeDecoded.session.layout(undefined);
+  signals(client).track(net.layout, (sub) => {
+    const v = sub.value();
+    if (generation === net.generation && v.tag === 'Ready') onLayout(v.value);
+  });
+  net.room = api.room.session.admission(undefined, {
+    onMessage: (_from, message) => { if (generation === net.generation) onSnapshot(toSnapshot(message)); },
+  });
+}
+
+// What the old Welcome carried, now the arena's typed `layout` query value.
+function onLayout(l) {
+  const designs = l.designs.map((d, id) => ({
+    id, name: d.name, dir: d.dir, chip: d.chip, hue: d.hue, cost: Number(d.cost), mass: d.mass, steps: Number(d.steps),
+    parts: d.parts.map((p) => ({ kind: p.kind, gx: p.gx, gy: p.gy, gz: p.gz, face: p.face })),
+  }));
+  const next = {
+    arenaR: l.arena_r, padR: l.pad_r, padH: l.pad_h, rampEnd: l.ramp_end, rampHalf: l.ramp_half, moatShrink: l.moat_shrink,
+    hazards: l.hazards.map((h) => ({ kind: h.kind, x: h.x, y: h.y, r: h.r })), premades: Number(l.premades), designs,
+  };
+  if (W) { W.designs = next.designs; W.premades = next.premades; W.hazards = next.hazards; } else W = next;
   W.designs.forEach(prepDesign);
   buildArena();
   ins.code.clear(); ins.pending.clear();
@@ -2582,52 +2680,13 @@ function onWelcome(w) {
   paintPilot();
 }
 
-// A custom design was deployed or updated. Bots already in the arena under
-// this id are drawn with the new parts from the next frame.
-function onDesign(d) {
-  // Before the Welcome there is no table to patch, and an id past the end
-  // would leave a hole. The next Welcome carries the design either way.
-  if (!W || d.id > W.designs.length) return;
-  const old = W.designs[d.id];
-  prepDesign(d);
-  W.designs[d.id] = d;
-  for (const x of old ? [old, d] : [d]) {
-    for (const url of [srcUrl(x), bpUrl(x)]) { ins.code.delete(url); ins.pending.delete(url); }
-  }
-  if (ins.design === d.id) showDesign(d);
-  if (custom.id === d.id) setCustom(d.id, d.name);
-  paintCustom();
-}
-
-// This player's agent deployed design `r.id`. Its Design frame may come
-// before or after this one.
-function onReady(r) {
-  if (W && r.id < W.premades) return;
-  setCustom(r.id, r.name);
-  custom.freshAt = performance.now();
-  paintCustom();
-  setTimeout(syncCards, 4100);              // the new card's pulse ends
-  $('cards').scrollLeft = 0;
-  if (document.hidden) custom.announce = r.name; else announceDeploy(r.name);
-}
-
-// With the sheet open its status strip carries the news, in the same words;
-// a toast over it would only cover it.
-function announceDeploy(name) {
-  if ($('mcp').hidden) { deployToast(name); return; }
-  const strip = $('mcp-status');
-  strip.classList.remove('fresh');
-  void strip.offsetWidth;                   // restart the pulse on a second deploy
-  strip.classList.add('fresh');
-}
-
 function setCustom(id, name) {
   custom.id = id; custom.name = name;
   store.set(CUSTOM_KEY, id < 0 ? '' : JSON.stringify({ id, name, token: playerToken }));
 }
 
-// The Welcome does not say whose a design is. After a reload the deployed bot
-// is taken back only if this token deployed that id under that name.
+// After a reload the deployed bot is taken back only if this token deployed
+// that id under that name.
 function restoreCustom() {
   let c = custom.id >= 0 ? custom : null;
   if (!c) {
@@ -2640,22 +2699,16 @@ function restoreCustom() {
 
 function paintCustom() { syncCards(); paintMcp(); }
 
-function onOwn(o) {
+function onOwn(slot) {
   const had = me.slot;
-  me.slot = o.bot; me.auto = o.auto; me.ecu = o.ecu; me.ecuSlot = o.selected;
-  if (had !== me.slot) {
-    if (me.slot !== NOBODY) { cam.god = false; cam.dist = 11.5; cam.pitch = 0.4; cam.touched = -100; paintCam(); }
-    else { cam.dist = 15; cam.pitch = 0.46; me.lost = { slot: had, at: performance.now() }; }
-    paintPilot();
-    syncCards();
-  } else if (hadAuto !== me.auto) paintPilot();
-  hadAuto = me.auto;
+  if (had === slot) return;
+  me.slot = slot;
+  if (slot === NOBODY) me.auto = false;
+  if (me.slot !== NOBODY) { cam.god = false; cam.dist = 11.5; cam.pitch = 0.4; cam.touched = -100; paintCam(); }
+  else if (had !== NOBODY) { cam.dist = 15; cam.pitch = 0.46; me.lost = { slot: had, at: performance.now() }; }
+  paintPilot();
+  syncCards();
 }
-let hadAuto = false;
-
-// The server drops a client it has not heard from in 20 s; spectators send
-// nothing else, so they ping.
-setInterval(() => send(wire.ping()), 5000);
 
 // ---------------------------------------------------------------- input
 
@@ -2679,8 +2732,13 @@ function sendInput() {
   const throttle = (held.has('KeyW') || held.has('ArrowUp') ? 1 : 0) - (held.has('KeyS') || held.has('ArrowDown') ? 1 : 0);
   // Positive steer turns right (the arena drives left = throttle + steer).
   const steer = (held.has('KeyD') || held.has('ArrowRight') ? 1 : 0) - (held.has('KeyA') || held.has('ArrowLeft') ? 1 : 0);
-  send(wire.input(throttle, steer, buttons()));
+  const b = buttons();
+  const key = `${throttle},${steer},${b}`;
+  if (key === steering.sent && performance.now() - steering.at < 1000) return;
+  steering.sent = key; steering.at = performance.now();
+  act({ tag: 'Steer', values: [throttle * 127, steer * 127, (b & 1) !== 0, (b & 2) !== 0] });
 }
+const steering = { sent: '', at: 0 };
 setInterval(() => { if (!me.auto) sendInput(); }, 33);
 
 // A press goes out at once rather than waiting for the next 30 Hz slot.
@@ -2704,7 +2762,7 @@ window.addEventListener('keydown', (e) => {
     else if (!$('mcp').hidden) closeModal();
     else if (!$('join-modal').hidden) return;
     else if (clip) exitReplay();
-    else if (me.slot !== NOBODY) send(wire.despawn());
+    else if (me.slot !== NOBODY) act({ tag: 'Withdraw' });
     else if (sel.slot !== NOBODY) select(NOBODY);
     else setDrawer(false);
     return;
@@ -2723,18 +2781,14 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if (e.repeat) return;
-  if (e.code === 'KeyP') { if (me.slot !== NOBODY && !clip) send(wire.auto(!me.auto)); }
+  if (e.code === 'KeyP') { if (me.slot !== NOBODY && !clip) { me.auto = !me.auto; act({ tag: 'Auto', value: me.auto }); paintPilot(); } }
   else if (e.code === 'KeyC') { if (clip) exitReplay(); else enterReplay(); }
   else if (e.code === 'KeyM') sound.toggle();
   else if (e.code === 'KeyI') setDrawer($('drawer').classList.contains('shut'));
 });
 window.addEventListener('keyup', (e) => { if (held.delete(e.code) && piloting()) sendInput(); });
 window.addEventListener('blur', release);
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { release(); return; }
-  // A deploy that landed while the tab was in the background is announced now.
-  if (custom.announce) { announceDeploy(custom.announce); custom.announce = ''; }
-});
+document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
 
 const ndc = new THREE.Vector2(), raycaster = new THREE.Raycaster(), hitAt = new THREE.Vector3();
 
@@ -2817,14 +2871,6 @@ function toast(text, sub = '', ms = 1500, cls = '') {
   toastTimer = setTimeout(() => el.classList.remove('on'), ms);
 }
 
-// A call to action, so it stays up longer than the other toasts.
-function deployToast(name) {
-  toast(`DEPLOYED: "${name}" — press `, '', 7000, 'deploy');
-  const key = document.createElement('kbd');
-  key.textContent = '[R]';
-  $('toast').append(key, ' to spawn!');
-}
-
 const proofText = {};
 function put(id, text) { if (proofText[id] !== text) { proofText[id] = text; $(id).textContent = text; } }
 
@@ -2832,8 +2878,9 @@ function paintProof(s) {
   put('p-bots', String(s.live));
   put('p-parts', String(s.parts));
   put('p-hz', s.hz.toFixed(1));
-  put('p-lat', `${s.p50} / ${s.p99} / ${s.max}`);
-  put('p-faults', s.faults.toLocaleString('en-US'));
+  // The arena publishes poses, not its tick timings or ECU fault count.
+  put('p-lat', '–');
+  put('p-faults', '–');
 }
 
 const CHIP_TIER = ['T0', 'T1', 'T2'];
@@ -2865,7 +2912,7 @@ function planSvg(d) {
 function dropIn(d) {
   sound.arm();
   if (clip) exitReplay();
-  send(wire.spawn(d.id));
+  act({ tag: 'Spawn', value: d.id });
   sound.swell();
   toast(d.name, 'dropping in');
   canvas.focus();
@@ -2970,7 +3017,7 @@ function select(slot) {
     if (i >= 0) sel.serial = s.bots[i].serial;
     setDrawer(true);
   }
-  send(wire.select(slot));
+  findOwn();
 }
 
 const HIRSEL_TOKEN = /(\/\/[^\n]*)|("(?:[^"\\\n]|\\.)*")|\b(pub|fn|let|mut|if|else|match|for|in|return|type|const|view|bound|isolate|while|loop|break|continue|true|false|import|use|waits|steps|bytes)\b|\b([A-Z][A-Za-z0-9_]*)\b|\b(\d[\d_]*(?:\.\d+)?(?:u8|u16|u32|u64|i8|i16|i32|i64|f64)?)\b/g;
@@ -3046,7 +3093,7 @@ function buildParts(d) {
   d.rows = d.parts.map((p) => {
     const row = document.createElement('div');
     row.className = 'part';
-    row.innerHTML = `<span>${wire.KIND_NAMES[p.kind] || p.kind} <span class="at">${p.gx},${p.gy},${p.gz}</span></span><div class="bar"><div></div></div><span class="pct"></span>`;
+    row.innerHTML = `<span>${KIND_NAMES[p.kind] || p.kind} <span class="at">${p.gx},${p.gy},${p.gz}</span></span><div class="bar"><div></div></div><span class="pct"></span>`;
     host.appendChild(row);
     return { row, fill: row.querySelector('.bar > div'), pct: row.querySelector('.pct'), last: -1 };
   });
@@ -3089,7 +3136,7 @@ function paintInspector() {
   let html, cls;
   if (e.faults === 0) { html = 'No ECU fault recorded.'; cls = 'fault ok'; }
   else {
-    const name = wire.FAULTS[e.fault] || `fault ${e.fault}`;
+    const name = FAULTS[e.fault] || `fault ${e.fault}`;
     const site = e.site === 0 ? 'no site reported' : `site 0x${e.site.toString(16).padStart(8, '0')}`;
     const age = e.faultAge >= 65535 ? 'over 18 min ago' : `${(e.faultAge / 60).toFixed(1)} s ago`;
     html = `ECU FAULT: ${name}<small>${site} · ${age}</small>`;
@@ -3192,7 +3239,7 @@ function paintMcp() {
   $('mcp-json').textContent = JSON.stringify({ mcpServers: { brownout: { url } } }, null, 2);
   $('mcp-prompt').textContent = STARTER_PROMPT;
   $('mcp-status').classList.toggle('ready', !!d);
-  $('mcp-status-text').textContent = d ? `DEPLOYED: "${d.name}" — press [R] to spawn!` : 'Waiting for your agent to call deploy. This tab announces it.';
+  $('mcp-status-text').textContent = d ? `DEPLOYED: "${d.name}" — press [R] to spawn!` : 'Waiting for your agent to call deploy.';
   $('mcp-spawn').hidden = !d;
 }
 
@@ -3247,9 +3294,8 @@ function paintRoom() {
   pill.hidden = !roomState.isPrivate;
   floorCtrl.hidden = !roomState.canSetFloor;
   if (roomState.isPrivate) {
-    const lock = roomState.locked ? 'LOCKED · ' : '';
     const title = roomState.name && roomState.name !== `Arena ${roomState.code}` ? `${roomState.name} (${roomState.code})` : roomState.code;
-    $('room-label').textContent = `${lock}${title}`;
+    $('room-label').textContent = title;
     document.title = `${roomState.name || roomState.code} · Brownout`;
   } else {
     document.title = 'Brownout: robot combat in one Hirsel box';
@@ -3271,43 +3317,52 @@ function paintRoom() {
   $('btn-floor-inc').disabled = val >= max;
 }
 
-function onArenaInfo(info) {
+// The lobby's Admission: which arena this player may watch and drive, and
+// whether they created it (then they set its AI bot count).
+function onArenaInfo(seat) {
+  const info = seat.arena;
+  const floor = Number(info.floor);
   const prevFloor = roomState.floor;
   const prevCode = roomState.code;
-  roomState.floor = info.floor;
-  roomState.max = info.max;
-  roomState.isPrivate = info.isPrivate;
-  roomState.locked = info.locked;
-  roomState.canSetFloor = info.canSetFloor;
-  roomState.hazards = info.hazards;
-  roomState.code = info.code;
+  roomState.isPrivate = info.id !== 1n;
+  roomState.code = roomState.isPrivate ? roomState.targetCode : '';
   roomState.name = info.name;
+  roomState.max = floor;
+  roomState.floor = prevCode === roomState.code && prevFloor >= 0 ? prevFloor : floor;
+  roomState.canSetFloor = seat.owner;
+  roomState.hazards = info.hazards;
   $('join-modal').hidden = true;
-  if (info.isPrivate && info.code) {
-    setUrlArena(info.code);
-    if (roomState.passcode) sessionStore.set(ROOM_PASS_PREFIX + info.code, roomState.passcode);
+  if (roomState.isPrivate) {
+    setUrlArena(roomState.code);
+    if (roomState.passcode) sessionStore.set(ROOM_PASS_PREFIX + roomState.code, roomState.passcode);
   }
   paintRoom();
-  if (prevCode === info.code && prevFloor >= 0 && prevFloor !== info.floor) {
-    toast(`AI bots: ${info.floor}`, '', 2000);
-  }
 }
 
-function onArenaErr(err) {
+// The lobby refuses an unknown code and a wrong passcode alike (Denied).
+function onArenaErr(reason) {
+  if (reason === ERR.UNAVAILABLE) {
+    linkText('lobby unavailable · retrying');
+    const generation = net.generation;
+    setTimeout(() => { if (generation === net.generation) connect(); }, 1500);
+    return;
+  }
   roomState.rejected = true;
+  $('link').textContent = '';
   const code = roomState.targetCode;
-  const isMissing = err.reason === wire.ERR.NOT_FOUND;
-  if (err.reason === wire.ERR.BAD_PASS && code) sessionStore.set(ROOM_PASS_PREFIX + code, '');
+  const isMissing = reason === ERR.INVALID;
+  if (reason === ERR.DENIED && code) sessionStore.set(ROOM_PASS_PREFIX + code, '');
   $('join-modal-title').textContent = isMissing ? `Arena ${code} Not Found` : `Private Arena ${code}`;
   $('join-sub').textContent = isMissing
-    ? 'This arena does not exist or closed after 10 minutes empty.'
+    ? 'This arena code is not valid.'
     : 'Enter the passcode shared by the arena creator to join.';
   $('join-pass-wrap').hidden = isMissing;
   $('join-submit').hidden = isMissing;
   $('join-create').hidden = !isMissing;
   const errEl = $('join-err');
-  if (err.reason === wire.ERR.BAD_PASS || err.reason === wire.ERR.FULL) {
-    errEl.textContent = err.message || 'Could not join arena.';
+  const tried = roomState.passcode !== '';
+  if (reason === ERR.FULL || (reason === ERR.DENIED && tried)) {
+    errEl.textContent = reason === ERR.FULL ? 'This arena is full.' : 'No arena has that code and passcode.';
     errEl.hidden = false;
   } else {
     errEl.hidden = true;
@@ -3317,19 +3372,15 @@ function onArenaErr(err) {
   if (!isMissing) {
     $('join-pass').value = '';
     setTimeout(() => $('join-pass').focus(), 20);
-    fetch(`/api/arenas/${encodeURIComponent(code)}`).then((r) => r.ok ? r.json() : null).then((meta) => {
-      if (meta && meta.exists && !$('join-modal').hidden) {
-        $('join-modal-title').textContent = `Join "${meta.name}"`;
-        $('join-sub').textContent = `Code ${meta.code} · ${meta.bots} AI bots · ${meta.players} online · passcode required.`;
-      }
-    }).catch(() => {});
   }
 }
 
 function setArenaFloor(next) {
   if (!roomState.canSetFloor) return;
   const clamped = clamp(Math.round(next), 0, roomState.max);
-  send(wire.floor(clamped));
+  act({ tag: 'Floor', value: clamped });
+  roomState.floor = clamped;
+  paintRoom();
   canvas.focus();
 }
 
@@ -3376,6 +3427,7 @@ for (const b of document.querySelectorAll('#ar-presets button')) {
 }
 $('ar-bots').addEventListener('input', (e) => syncCreateBots(e.target.value));
 
+const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 $('arena-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const btn = $('ar-submit');
@@ -3387,13 +3439,13 @@ $('arena-form').addEventListener('submit', async (e) => {
   const passcode = $('ar-pass').value.trim();
   const hazards = $('ar-hazards').checked;
   try {
-    const res = await fetch('/api/arenas', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name, bots, passcode, hazards }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    const code = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => CODE_CHARS[b % CODE_CHARS.length]).join('');
+    const data = { code };
+    try {
+      settled(await (await lobby()).call.arenas.create({ name: name || `Arena ${code}`, code, passcode, floor: BigInt(bots), hazards }));
+    } catch (err) {
+      throw new Error({ Full: 'The server has no room for another arena.', Invalid: 'Check the name and passcode.', Denied: 'Not allowed.' }[err.reason] || 'Could not create arena.');
+    }
     closeArenaModal();
     $('ar-name').value = '';
     $('ar-pass').value = '';
@@ -3682,7 +3734,7 @@ function frame(ms) {
 }
 
 if (new URLSearchParams(location.search).has('debug')) {
-  window.brownout = { THREE, wire, scene, camera, renderer, live, me, sel, pose, cam, arena, bat, custom, onSnapshot, onOwn, onWelcome, onDesign, onReady, fireEvents, get W() { return W; }, get clip() { return clip; } };
+  window.brownout = { THREE, scene, camera, renderer, live, me, sel, pose, cam, arena, bat, custom, onSnapshot, onOwn, onLayout, fireEvents, get W() { return W; }, get clip() { return clip; } };
 }
 
 // The drawer hangs below the proof bar, which wraps on a narrow window.

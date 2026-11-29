@@ -13,7 +13,11 @@ hirsel build workshop --locked -o bin/workshop-place
 hirsel build lobby --locked -o bin/lobby-place
 hirsel build arena --locked -o bin/arena-place
 hirsel build . --locked -o bin/brownout
+hirsel sdk ts arena --locked -o web/sdk/arena
+hirsel sdk ts lobby --locked -o web/sdk/lobby
 ```
+
+The browser talks to both Places through the clients `hirsel sdk ts` generates into `web/sdk/`, which the lobby serves at `/sdk/`. They are build output and not committed: each binds the exact release identity of its Place, and the client refuses a session whose identity differs, so regenerate them whenever the arena or lobby changes.
 
 For a container build, supply the same installed toolchain with `docker build --build-context hirsel-toolchain="$HIRSEL_PREFIX" -t brownout .`.
 
@@ -37,7 +41,15 @@ The lobby serves the site at `/` and exposes its typed entries at `/hirsel`. Fro
 
 The supplied `arena.hcfg` selects public arena 1. Provision a separate ordinary arena instance for each additional slot (2 through 9), with its own `bots/` assets and Disk Store. Copy the ID, seed, floor and hazard setting returned by creation into its `arena.hcfg`, following the public example. Each instance listens on port 8096 plus its ID and checks the bound player and assignment against the lobby on loopback. Its tick owner advances the 60 Hz world and subscribes to the arena's render rows. The arena commits those rows with the checkpoint every third tick. The tick owner broadcasts the assembled snapshot, tagged with the tick and design revision, through the ephemeral watch-only player Room. A restart resumes the last committed tick, PCG stream, bot memory and queued inputs. The premade design revision binds the roster and the linked brain code.
 
-The lobby serves static files and Runner wire sessions. A published ECU replaces the brain of that player's live bot on its next due ECU tick. The arena keeps the selected chassis and its chip budgets. It checkpoints the ECU generation and memory with the physics state. A new generation starts with fresh ECU memory. The public MCP mount is pending.
+The lobby serves static files and Runner wire sessions. The page admits the player through the lobby's `arenas/lookup`, then opens a session on the arena's own port, reads its `session/layout` query and watches the `session/admission` Room for snapshots. Its inputs go to `main/input`, which returns the pilot number its bot's pose carries. A published ECU replaces the brain of that player's live bot on its next due ECU tick. The arena keeps the selected chassis and its chip budgets. It checkpoints the ECU generation and memory with the physics state. A new generation starts with fresh ECU memory. The public MCP mount is pending.
+
+## Browser check
+
+With the lobby, workshop and public arena running, drive the page's SDK clients in headless Chrome or Firefox. `--private` also joins a private arena created through `arenas/create` and running on its own port.
+
+```sh
+python3 -I tools/verify_browser.py --private CODE:PASSCODE
+```
 
 ## Workshop law
 
