@@ -6,43 +6,6 @@ pub type Access: send {
     net: Net
 }
 
-pub type Pose: codec + send {
-    slot: u16,
-    serial: u32,
-    design: u16,
-    mask: u32,
-    x: i16,
-    y: i16,
-    z: i16,
-    qw: i16,
-    qx: i16,
-    qy: i16,
-    qz: i16,
-    score: u32,
-}
-
-pub type Fragment: codec + send {
-    slot: u16,
-    kind: u8,
-    hue: u8,
-    x: i16,
-    y: i16,
-    z: i16
-}
-
-pub type Snapshot: codec + send {
-    tick: u64,
-    revision: Bytes,
-    moat: f64,
-    bots: List[Pose],
-    debris: List[Fragment]
-}
-
-pub type Page: codec + send {
-    tick: u64,
-    page: u64
-}
-
 fn loopback(port: u16) -> Addr {
     Addr(ip: V4(0x7f000001u32), port)
 }
@@ -105,45 +68,6 @@ pub fn register_room(mut r: runner.Registry[Access, main.Tables]) -> Result[(),
         state: 0u32, message: 32768u32), 65536u64, 0u64, runner.DEFAULT_STEPS)
 }
 
-// Read the committed state in four pages within the Runner call reply allowance.
-// Only the tick owner reads these pages, before advancing to the next tick.
-pub fn sample(mut tx: store.Tx, t: main.Tables, caller: runner.Caller, take req: Page) -> Result[
-    Snapshot, main.Error] {
-    if caller.issuer != main.TICK_OWNER {
-        return Error(Forbidden)
-    }
-    let Some(saved) = store.fetch(tx, t.state, 0u8) ?=> |_| Store else {
-        return Error(Closed)
-    }
-    let Some(config) = store.fetch(tx, t.config, 0u8) ?=> |_| Store else {
-        return Error(Closed)
-    }
-    if req.tick != saved.tick || req.page >= 4 {
-        return Error(Invalid)
-    }
-    let mut bots: List[Pose] = list.new()
-    let mut debris: List[Fragment] = list.new()
-    for body in saved.bodies {
-        let b = view body.bot
-        if !b.live || body.slot / 64u64 != req.page {
-            continue
-        }
-        list.push(mut bots, Pose(slot: int.narrow(body.slot), serial: b.serial, design: b.design,
-            mask: b.mask, x: arena.q16(b.p.x, 100.0), y: arena.q16(b.p.y, 100.0), z: arena.q16(
-            b.p.z, 100.0), qw: arena.q16(b.q.w, 32000.0), qx: arena.q16(b.q.x, 32000.0),
-            qy: arena.q16(b.q.y, 32000.0), qz: arena.q16(b.q.z, 32000.0), score: b.score))
-    }
-    for (slot, d) in saved.debris {
-        if slot / 128u64 != req.page {
-            continue
-        }
-        list.push(mut debris, Fragment(slot: int.narrow(slot), kind: d.kind, hue: d.hue,
-            x: arena.q16(d.p.x, 100.0), y: arena.q16(d.p.y, 100.0), z: arena.q16(d.p.z, 100.0)))
-    }
-    Ok(Snapshot(tick: saved.tick, revision: clone(config.revision), moat: saved.moat_r,
-        bots: take bots, debris: take debris))
-}
-
 pub type Driver: send {
     status: Latest[runner.Status],
     access: Access,
@@ -176,6 +100,10 @@ pub fn drive(take job: Driver) -> bool waits {
         return false
     }
     let mut tick = last
+    let entry = runner.client.query_as_entry(code.describe(snapshot_rows), snapshot_slots())
+    let Ok(sub) = runner.client.subscribe(mut client, entry, (), 5000u64) else {
+        return false
+    }
     let Ok(take member) = (runner.room_client.join(take dial) : Result[runner.room_client.Room[
         Snapshot], runner.room_client.RoomError]) else {
         return false
@@ -197,28 +125,15 @@ pub fn drive(take job: Driver) -> bool waits {
         }
         let done = runner.client.call(mut client, runner.client.unrecovered_entry(code.describe(
             main.advance)), tick + 1u64, 5000u32)
-        let Ok(runner.client.Replied(answer: Returned(Ok(next)), ..)) = done else {
+        let Ok(runner.client.Replied(answer: Returned(Ok(next)), version)) = done else {
             return false
         }
         tick = next
-        if tick % 3u64 != 0 {
+        if !snapshot_tick(tick) {
             continue
         }
-        let mut packet = Snapshot(tick, revision: clone(job.config.revision), moat: 0.0,
-            bots: list.new(), debris: list.new())
-        for page in 0u64 .. 4 {
-            let reply = runner.client.call(mut client, runner.client.unrecovered_entry(
-                code.describe(sample)), Page(tick, page), 5000u32)
-            let Ok(runner.client.Replied(answer: Returned(Ok(take part)), ..)) = take reply else {
-                return false
-            }
-            packet.moat = part.moat
-            for p in part.bots {
-                list.push(mut packet.bots, p)
-            }
-            for p in part.debris {
-                list.push(mut packet.debris, p)
-            }
+        let Ok(take packet) = published_snapshot(mut client, sub, version, tick) else {
+            return false
         }
         if let Error(_) = runner.room_client.send(mut room, ToRoom(take packet)) {
             return false

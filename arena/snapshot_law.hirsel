@@ -1,0 +1,157 @@
+fn fill_debris(mut world: arena.World) {
+    for i in 0u64 .. arena.MAX_DEBRIS {
+        let x: f64 = float.from_int(i % 32u64)
+        let y: f64 = float.from_int(i / 32u64)
+        world.debris[i] = arena.Debris(live: true, kind: 0u8, hue: int.narrow(i % 16u64), p: vec.v3(
+            x - 16.0, y - 8.0, 5.0), v: vec.v3(1.0, 1.0, 0.0), turn: 0.0, rate: 0.0, life: if i <
+            8u64 {
+            4u32
+        } else {
+            300u32
+        })
+    }
+}
+
+fn seed_debris(mut tx: store.Tx, t: main.Tables, _caller: runner.Caller, take _arg: ()) -> Result[
+    (), main.Error] {
+    let saved = option.unwrap(store.fetch(tx, t.state, 0u8) ?=> |_| Store)
+    let config = option.unwrap(store.fetch(tx, t.config, 0u8) ?=> |_| Store)
+    let mut world = checkpoint.resume(config, saved)
+    fill_debris(mut world)
+    store.put(mut tx, t.state, 0u8, checkpoint.image(world)) ?=> |_| Store
+    session.write_snapshot(mut tx, t.snapshot, world, config.revision) ?=> |_| Store
+    Ok(())
+}
+
+fn snapshot_test_place(mut r: runner.Registry[session.Access, main.Tables]) -> Result[(),
+    runner.RegisterError] {
+    main.register(mut r)?
+    runner.transact_unrecovered(mut r, code.describe(seed_debris), 16777216u64,
+        runner.DEFAULT_STEPS)
+}
+
+fn snapshot_fixture(scratch: Dir, access: session.Access, tasks: Tasks) -> runner.PlaceConfig[
+    session.Access, main.Tables, session.Access] {
+    let mut wire = runner.wire_defaults(1048576u64)
+    wire.n_pool = 67108864u64
+    wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 2u64, 1u64, 1u32, 0u64))
+    let grants: runner.Grants[session.Access, main.Tables, session.Access] = runner.Grants(
+        attempt: None, call: None, claim: None, bind: Some(runner.Mint(seed: clone(access),
+        mint: session.mint, mint_bytes: 65536u64, mint_steps: runner.DEFAULT_STEPS)))
+    runner.PlaceConfig(backing: Temp(scratch), sizes: store.default_settings(), selection: Current(
+        0u64), place: code.describe(snapshot_test_place), n_place: main.PLACE_BYTES,
+        on_migrate: None, schema: code.describe(main.schema), session: take wire,
+        max_sessions: 2u64, proxies: list.new(), publisher_bytes: Some(33554432u64), listen: Tcp(
+        Addr(ip: V4(0x7f000001u32), port: 0u16)), net: access.net, tasks, clock: access.clock,
+        random: access.random, stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64), wire: Some(
+        runner.wire(code.describe(session.bind), 1048576u64, runner.DEFAULT_STEPS)), grants: Some(
+        take grants), triggers: None, idle: None)
+}
+
+fn snapshot_bytes(snapshot: session.Snapshot) -> Bytes {
+    let mut bytes_out: Bytes = list.new()
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[session.Snapshot]), snapshot,
+        mut bytes_out))
+    take bytes_out
+}
+
+fn world_snapshot(world: arena.World, revision: Bytes) -> session.Snapshot {
+    let mut bots: List[session.Pose] = list.new()
+    let mut debris: List[session.Fragment] = list.new()
+    for i in 0u64 .. list.len(world.bots) {
+        if world.bots[i].live {
+            let bot = view world.bots[i]
+            list.push(mut bots, session.Pose(slot: int.narrow(i), serial: bot.serial,
+                design: bot.design, mask: bot.mask, x: arena.q16(bot.p.x, 100.0), y: arena.q16(
+                bot.p.y, 100.0), z: arena.q16(bot.p.z, 100.0), qw: arena.q16(bot.q.w, 32000.0),
+                qx: arena.q16(bot.q.x, 32000.0), qy: arena.q16(bot.q.y, 32000.0), qz: arena.q16(
+                bot.q.z, 32000.0), score: bot.score))
+        }
+    }
+    for i in 0u64 .. list.len(world.debris) {
+        if world.debris[i].live {
+            let piece = world.debris[i]
+            list.push(mut debris, session.Fragment(slot: int.narrow(i), kind: piece.kind,
+                hue: piece.hue, x: arena.q16(piece.p.x, 100.0), y: arena.q16(piece.p.y, 100.0),
+                z: arena.q16(piece.p.z, 100.0)))
+        }
+    }
+    session.Snapshot(tick: world.tick, revision: clone(revision), moat: world.moat_r,
+        bots: take bots, debris: take debris)
+}
+
+fn assert_snapshot(mut client: runner.client.Client, sub: u32, version: u64, world: arena.World,
+    revision: Bytes) -> u64 waits {
+    let Ok(take observed) = session.published_snapshot(mut client, sub, version, world.tick) else {
+        let mut why = string.from("snapshot subscription did not assemble tick ")
+        string.push_u64(mut why, world.tick)
+        fail(take why)
+    }
+    let bytes_out = snapshot_bytes(observed)
+    if bytes_out != snapshot_bytes(world_snapshot(world, revision)) {
+        let mut why = string.from("subscription rows differ from world at tick ")
+        string.push_u64(mut why, world.tick)
+        fail(take why)
+    }
+    list.len(bytes_out)
+}
+
+@test
+fn seeded_snapshot_subscription(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks, net: Net) ->
+    Result[(), ()] waits {
+    let (take simulation, _) = std.sim.world.new(7004u64, 0u64, 0u64)
+    let mut sim = take simulation
+    let seed = std.sim.world.choose(mut sim, 1000000u64)
+    let catalog = result.unwrap(roster.load(bots))
+    let config = checkpoint.Config(id: 1u64, seed, revision: checkpoint.revision(catalog),
+        floor: 128u64, hazards: true, roster: take catalog)
+    let mut oracle = checkpoint.initial(config)
+    fill_debris(mut oracle)
+    let random = provide.random(7004u64)
+    let owner_key = b"test tick owner"
+    let access = session.Access(setup: directory.arenas.Setup(id: config.id, seed,
+        floor: config.floor, hazards: config.hazards), owner_key: clone(owner_key), clock, random,
+        net)
+    let fixture = result.unwrap(runner.fixture.start(snapshot_fixture(scratch, access, tasks),
+        5000u64))
+    let keys = result.unwrap(runner.client.entry_keys(code.describe(snapshot_test_place)))
+    let address = option.unwrap(runner.fixture.status(fixture).addr)
+    let mut client = result.unwrap(runner.client.client_at(net, clock, random, keys,
+        std.wsock.defaults(), address, b"localhost", Some(take owner_key), None, 5000u64))
+    let booted = result.unwrap(runner.client.call(mut client, runner.client.unrecovered_entry(
+        code.describe(main.boot)), clone(config), 5000u32))
+    if let Returned(Ok(0u64)) = booted.answer {} else {
+        fail("arena did not boot for the subscription")
+    }
+    let seeded = result.unwrap(runner.client.call(mut client, runner.client.unrecovered_entry(
+        code.describe(seed_debris)), (), 5000u32))
+    if let Returned(Ok(())) = seeded.answer {} else {
+        fail("arena did not seed debris")
+    }
+    let sub = result.unwrap(runner.client.subscribe(mut client, runner.client.query_as_entry(
+        code.describe(session.snapshot_rows), session.snapshot_slots()), (), 5000u64))
+    let _ = assert_snapshot(mut client, sub, seeded.version, oracle, config.revision)
+    let mut large = false
+    for tick in 1u64 .. 13u64 {
+        main.step(mut oracle, list.new())
+        let reply = result.unwrap(runner.client.call(mut client, runner.client.unrecovered_entry(
+            code.describe(main.advance)), tick, 5000u32))
+        if let Returned(Ok(at)) = reply.answer {
+            if at != tick {
+                fail("advance acknowledged a different tick")
+            }
+        } else {
+            fail("arena did not advance")
+        }
+        if session.snapshot_tick(tick) {
+            let size = assert_snapshot(mut client, sub, reply.version, oracle, config.revision)
+            large = large || size > 8192u64
+        }
+    }
+    if !large {
+        fail("seeded run did not publish a snapshot larger than 8 KiB")
+    }
+    runner.client.close(take client)
+    let _ = result.unwrap(runner.fixture.end(take fixture, 5000u64))
+    Ok(())
+}

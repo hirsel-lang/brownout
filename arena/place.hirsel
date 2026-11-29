@@ -24,11 +24,7 @@ pub fn main(data: Dir, assets: Dir, net: Net, clock: Clock, random: Random, task
         wire.n_pool = 67108864u64
         wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 18u64, 1u64, 1u32,
             0u64))
-        // The tick owner shares the root with Runner and the Disk writer.
-        let mut sizes = store.default_settings()
-        sizes.limits = Some(store.StoreLimits(frame: 4194304u64, value: 2097152u64, meta: 65536u64))
-        sizes.resident_limit = Some(100663296u64)
-        let cfg = runner.PlaceConfig(backing: Disk(data), sizes: take sizes,
+        let cfg = runner.PlaceConfig(backing: Disk(data), sizes: store.default_settings(),
             selection: runner.launch_selection(args) ?=> Usage, place: code.describe(register),
             n_place: PLACE_BYTES, on_migrate: None, schema: code.describe(schema),
             session: take wire, max_sessions: 18u64, proxies: list.new(), publisher_bytes: Some(
