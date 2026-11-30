@@ -29,11 +29,20 @@ pub fn verify(token: Option[String], app: App) -> Option[Player] {
         arena_keys: clone(app.arena_keys))))
 }
 
-fn connect(player: Player, address: Addr, keys: List[Bytes]) -> Result[runner.client.Client,
-    runner.client.CallError] waits {
-    runner.client.client_at(player.app.tasks, player.app.net, player.app.clock, player.app.random,
+fn connect(player: Player, address: Addr, keys: List[Bytes], service: String) ->
+    Result[runner.client.Client, String] waits {
+    let credential = directory.arenas.credential(clone(player.token))
+    let budget = runner.client.client_cost(credential)
+    Ok(runner.client.client_at(player.app.tasks, budget, player.app.net, player.app.clock, player.app.random,
         keys, std.wsock.defaults(std.http_origin.native_origin()), address, b"localhost",
-        directory.arenas.credential(clone(player.token)), None, 5000u64)
+        take credential, None, 5000u64) ?=> |why| match why {
+        Underfunded(shortage) => directory.arenas.underfunded_text(service, shortage),
+        _ => {
+            let mut text = string.from(service)
+            string.push(mut text, " unavailable")
+            take text
+        },
+    })
 }
 
 type Empty: codec + send {}
@@ -62,10 +71,11 @@ type Status: codec {
 
 fn run(player: Player, take op: game.workshop.Operation, bp: String, source: String) ->
     mcp.server.Step waits {
-    let Ok(take conn) = connect(player, game.workshop.address(), player.app.workshop_keys) else {
-        return ToolError("workshop unavailable")
+    let mut client = match connect(player, game.workshop.address(), player.app.workshop_keys,
+        "workshop") {
+        Ok(take conn) => take conn,
+        Error(take why) => return ToolError(take why),
     }
-    let mut client = take conn
     let done = runner.client.call(mut client, runner.client.granted_entry(code.describe(
         workshop.main.submit)), game.workshop.Submission(operation: take op, blueprint: string.from(
         bp), source: string.from(source)), 60000u32)
@@ -129,10 +139,11 @@ fn rules(_input: Empty, mut _call: mcp.server.Call, _clock: Clock, who: mcp.serv
 fn report(_input: Empty, mut _call: mcp.server.Call, _clock: Clock, who: mcp.server.Caller[Player])
     -> mcp.server.Step waits {
     let p = mcp.server.context(who)
-    let Ok(take wc) = connect(p, game.workshop.address(), p.app.workshop_keys) else {
-        return ToolError("workshop unavailable")
+    let mut workshop_client = match connect(p, game.workshop.address(), p.app.workshop_keys,
+        "workshop") {
+        Ok(take wc) => take wc,
+        Error(take why) => return ToolError(take why),
     }
-    let mut workshop_client = take wc
     let r = runner.client.call(mut workshop_client, runner.client.unrecovered_entry(code.describe(
         workshop.entries.readiness)), (), 5000u32)
     runner.client.close(take workshop_client)
@@ -140,10 +151,10 @@ fn report(_input: Empty, mut _call: mcp.server.Call, _clock: Clock, who: mcp.ser
         return ToolError("readiness unavailable")
     }
     let address = Addr(ip: V4(0x7f000001u32), port: directory.arenas.public_arena().port)
-    let Ok(take ac) = connect(p, address, p.app.arena_keys) else {
-        return ToolError("arena unavailable")
+    let mut arena_client = match connect(p, address, p.app.arena_keys, "arena") {
+        Ok(take ac) => take ac,
+        Error(take why) => return ToolError(take why),
     }
-    let mut arena_client = take ac
     let reply = runner.client.call(mut arena_client, runner.client.unrecovered_entry(code.describe(
         game.main.fight_report)), (), 5000u32)
     runner.client.close(take arena_client)

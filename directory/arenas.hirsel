@@ -118,6 +118,20 @@ pub fn credential(take token: Bytes) -> runner.credential.Credential {
     })
 }
 
+pub fn underfunded_text(operation: String, shortage: runner.client.WorkerShortage) -> String {
+    let mut text = string.from(operation)
+    string.push(mut text, " underfunded: needs ")
+    string.push_u64(mut text, shortage.needed.tasks)
+    string.push(mut text, " tasks and ")
+    string.push_u64(mut text, shortage.needed.byte_count)
+    string.push(mut text, " bytes, available ")
+    string.push_u64(mut text, shortage.available.tasks)
+    string.push(mut text, " tasks and ")
+    string.push_u64(mut text, shortage.available.byte_count)
+    string.push(mut text, " bytes")
+    take text
+}
+
 pub fn player(token: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
     if list.len(token) != 32u64 {
         return Error(Rejected)

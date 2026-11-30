@@ -38,14 +38,14 @@ pub fn main(data: Dir, assets: Dir, net: Net, clock: Clock, random: Random, task
         let (commands, pending): (Sender[session.CommandRequest], Receiver[session.CommandRequest]) =
             channel.new(INPUT_LIMIT)
         let access = session.Access(setup: clone(setup), owner_key: take key, clock, random, net,
-            tasks, workshop_at: workshop.address(), commands: take commands)
+            tasks, errors: Some(errors), workshop_at: workshop.address(), commands: take commands)
         let grants = session.grants(access, 65536u64)
         let mut wire = runner.wire_defaults(1048576u64, take origin)
-        wire.n_granted = 4194304u64 + session.native_client_bytes(false)
+        wire.n_granted = 4194304u64 + runner.client.worker_cost(SocketWorkers).byte_count
         wire.n_pool = 67108864u64
         wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 18u64, 1u64, 1u32,
             0u64))
-        let bind_bytes = 1048576u64 + session.native_client_bytes(true)
+        let bind_bytes = 1048576u64 + runner.client.worker_cost(SocketWithProvider).byte_count
         let cfg = runner.PlaceConfig(backing: runner.disk_backing(data), sizes: store.default_settings(),
             selection: runner.launch_selection(args) ?=> Usage, place: code.describe(register),
             n_place: PLACE_BYTES, on_migrate: None, schema: code.describe(schema),

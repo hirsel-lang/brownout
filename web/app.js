@@ -2465,12 +2465,13 @@ const tokenBytes = () => Uint8Array.from(playerToken.match(/../g), (h) => parseI
 const net = { lobby: null, arena: null, arenaId: 0n, layout: null, generation: 0, pilot: 0 };
 const ERR = { DENIED: 'Denied', FULL: 'Full', INVALID: 'Invalid', UNAVAILABLE: 'Unavailable' };
 
-async function openSession(sdk, port, credential, onState) {
+async function openSession(sdk, port, credential, onState, include = () => true) {
   const url = new URL('/hirsel', location.href);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   if (port) url.port = port;
   const client = await Client.open({
-    url: url.href, identity: sdk.identity, kinds: sdk.kind, wants: sdk.want,
+    url: url.href, identity: sdk.identity, kinds: sdk.kind.filter(include),
+    wants: sdk.want.filter((_, index) => include(sdk.kind[index])),
     storage: new MemoryStorage(), credential, onState,
   });
   return { ...sdk.bind(client), observe: client.observe.bind(client), close: () => client.close() };
@@ -2483,7 +2484,9 @@ export function openLobby(credential, onState) {
 
 // Remove the direct arena dial when front-place-route makes arena seats same-origin.
 export function openArena(port, credential, onState) {
-  return openSession(arenaSdk, port, credential, onState);
+  // Keep internal checkpoint reply reservations off the browser's subscription connection.
+  return openSession(arenaSdk, port, credential, onState,
+    (kind) => kind === 'room' || kind === 'query' || kind === 'granted');
 }
 
 function linkState(state) {

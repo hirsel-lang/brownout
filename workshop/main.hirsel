@@ -108,14 +108,19 @@ pub fn compile_error(take problem: compiler.CompileError) -> game.workshop.Reply
     }
 }
 
-fn connect_writer(a: Runtime) -> Result[runner.client.Client, runner.client.CallError] waits {
-    runner.client.client_at(a.tasks, a.net, a.clock, a.random, a.keys, std.wsock.defaults(
-        std.http_origin.native_origin()), game.workshop.address(), b"localhost",
-        directory.arenas.credential(clone(a.writer)), None, 5000u64)
+fn connect_writer(a: Runtime) -> Result[runner.client.Client, String] waits {
+    let credential = directory.arenas.credential(clone(a.writer))
+    let budget = runner.client.client_cost(credential)
+    Ok(runner.client.client_at(a.tasks, budget, a.net, a.clock, a.random, a.keys, std.wsock.defaults(
+        std.http_origin.native_origin()), game.workshop.address(), b"localhost", take credential,
+        None, 5000u64) ?=> |why| match why {
+        Underfunded(shortage) => directory.arenas.underfunded_text("workshop writer", shortage),
+        _ => "workshop writer unavailable",
+    })
 }
 
 fn select_design(a: Runtime, owner: Bytes) -> Result[Option[game.workshop.Fit], String] waits {
-    let mut client = connect_writer(a) ?=> |_| "workshop writer unavailable"
+    let mut client = connect_writer(a)?
     let reply = runner.client.call(mut client, runner.client.unrecovered_entry(code.describe(
         entries.spawn_design)), clone(owner), 5000u32)
     runner.client.close(take client)
@@ -126,7 +131,7 @@ fn select_design(a: Runtime, owner: Bytes) -> Result[Option[game.workshop.Fit], 
 }
 
 fn recover(a: Runtime, owner: Bytes) -> Result[Option[Live], String] waits {
-    let mut client = connect_writer(a) ?=> |_| "workshop writer unavailable"
+    let mut client = connect_writer(a)?
     let result = runner.client.call(mut client, runner.client.unrecovered_entry(code.describe(
         entries.selection)), clone(owner), 5000u32)
     let answer: Result[Option[Live], String] = match take result {
@@ -173,10 +178,10 @@ fn restore(a: Runtime, mut client: runner.client.Client, owner: Bytes, ready: en
 }
 
 fn commit(a: Runtime, owner: Bytes, take design: game.workshop.Design) -> game.workshop.Reply waits {
-    let Ok(take connected) = connect_writer(a) else {
-        return Refused("workshop writer unavailable")
+    let mut client = match connect_writer(a) {
+        Ok(take connected) => take connected,
+        Error(take why) => return Refused(take why),
     }
-    let mut client = take connected
     let reply = runner.client.call(mut client, runner.client.transact_entry(code.describe(
         entries.publish)), entries.Publish(owner: clone(owner), design: take design), 5000u32)
     runner.client.close(take client)
