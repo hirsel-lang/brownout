@@ -2,6 +2,10 @@ pub fn main(data: Dir, assets: Dir, net: Net, clock: Clock, random: Random, task
     args: Args, process: Process, errors: Stderr) -> Result[(), Exit] waits {
     runner.main(args, process, errors, tasks, clock, code.describe(register), code.describe(schema),
         scoped fn(take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {
+        let lobby_at = peer_address(args, "--lobby", session.loopback(8080u16)) ?=> |why|
+            asset_error(errors, "--lobby", why)
+        let workshop_at = peer_address(args, "--workshop", workshop.address()) ?=> |why|
+            asset_error(errors, "--workshop", why)
         let origin = directory.arenas.browser_origin(assets) ?=> |why|
             asset_error(errors, "browser.hcfg", why)
         let raw = match std.file.read_bounded(assets, "arena.hcfg", 4096u64) {
@@ -38,7 +42,7 @@ pub fn main(data: Dir, assets: Dir, net: Net, clock: Clock, random: Random, task
         let (commands, pending): (Sender[session.CommandRequest], Receiver[session.CommandRequest]) =
             channel.new(INPUT_LIMIT)
         let access = session.Access(setup: clone(setup), owner_key: take key, clock, random, net,
-            tasks, errors: Some(errors), workshop_at: workshop.address(), commands: take commands)
+            tasks, errors: Some(errors), lobby_at, workshop_at, commands: take commands)
         let grants = session.grants(access, 65536u64)
         let mut wire = runner.wire_defaults(1048576u64, take origin)
         wire.n_granted = 4194304u64 + runner.client.worker_cost(SocketWorkers).byte_count
@@ -75,6 +79,29 @@ pub fn main(data: Dir, assets: Dir, net: Net, clock: Clock, random: Random, task
         }
         Ok(served ?=> Start)
     })
+}
+
+fn peer_address(argv: Args, flag: String, fallback: Addr) -> Result[Addr, String] {
+    let mut address = fallback
+    let mut seen = false
+    for i in 0u64 .. args.len(argv) {
+        let Some(name) = args.get(argv, i) else { continue }
+        if name != flag { continue }
+        if seen { return Error("repeated peer address") }
+        seen = true
+        let Some(value) = args.get(argv, i + 1u64) else {
+            return Error("expected 127.0.0.1:PORT")
+        }
+        let Some(port_text) = std.string.strip_prefix(value, "127.0.0.1:") else {
+            return Error("expected 127.0.0.1:PORT")
+        }
+        let Ok(port) = (int.parse(port_text) : Result[u16, ParseError]) else {
+            return Error("expected 127.0.0.1:PORT")
+        }
+        if port == 0 { return Error("expected a nonzero peer port") }
+        address = session.loopback(port)
+    }
+    Ok(address)
 }
 
 fn forward_stop(take signal: (Receiver[()], Sender[()], Sender[()])) waits {

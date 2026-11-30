@@ -2,47 +2,24 @@
 
 Build a robot whose brain has to fit on its chip. Brownout is a multiplayer robot arena with 60 Hz physics and a 30 Hz electronic control unit (ECU) in every bot. Holding the high-voltage pad earns points and halves your step budget. The server, simulation and brains are 100% pure Hirsel. Premade brains run in the arena process. Published player brains run in the workshop's zero-capability `bots` pool.
 
-## Run the Places
+## Local development
 
-Build from the workspace root with the Hirsel toolchain and its bundled Runner and Store packages.
+Run from the workspace root with the Hirsel toolchain on your path. Prepare the ECU closure, then start the workspace with the CLI designated as the workshop's compiler worker.
 
 ```sh
-mkdir -p bin data/lobby data/arena data/workshop
 tools/workshop-closure
-hirsel build workshop --locked -o bin/workshop-place
-hirsel build lobby --locked -o bin/lobby-place
-hirsel build arena --locked -o bin/arena-place
-hirsel build . --locked -o bin/brownout
-hirsel sdk ts arena --locked -o sdk/arena
-hirsel sdk ts lobby --locked -o sdk/lobby
+hirsel dev . -- --hirsel-compiler-worker="$(command -v hirsel)"
 ```
 
-The lobby reads the generated manifests in `sdk/` to serve both Place bindings and their shared browser client at `/sdk/`. Regenerate the bindings whenever the arena or lobby changes. When upgrading the SDK runtime, generate both bindings under a fresh `sdk/` directory.
+Open http://127.0.0.1:8080. Hirsel supervises the lobby, public arena and workshop, and regenerates the lobby and arena bindings served at `/sdk/`. Press Ctrl-C to stop the workspace.
+
+## Container and Places
 
 For a container build, supply the same installed toolchain with `docker build --build-context hirsel-toolchain="$HIRSEL_PREFIX" -t brownout .`.
 
-The lobby, arena and workshop use separate Disk Stores. Give each instance its own working directory and mount its writable Store under `data/lobby`, `data/arena` or `data/workshop`. Initialize the lobby and start it on port 8080.
+The lobby, arena and workshop use separate Disk Stores. For a standalone instance, give each Place its own working directory and mount its writable Store under `data/lobby`, `data/arena` or `data/workshop`. The workshop runs on the same host as the arena. Its loopback listener serves the arena tick owner and the lobby's workshop tooling. It uses the installed Hirsel CLI as its designated compiler worker and loads bot modules into its `bots` pool.
 
-```sh
-bin/lobby-place --hirsel-install
-bin/lobby-place
-```
-
-Run the workshop on the same host as the arena. Its private loopback listener serves the arena tick owner and the lobby's workshop tooling. The workshop uses the installed Hirsel CLI as its designated compiler worker and loads bot modules into its `bots` pool.
-
-```sh
-bin/workshop-place --hirsel-install
-bin/workshop-place --hirsel-compiler-worker="$(command -v hirsel)"
-```
-
-With the lobby and workshop listening, install and start the public arena from another terminal.
-
-```sh
-bin/arena-place --hirsel-install
-bin/arena-place
-```
-
-The lobby serves the site at `/` and exposes its typed entries at `/hirsel`. From the local pair, run `hirsel call bin/lobby-place --url ws://127.0.0.1:8080/hirsel -- arenas/list_arenas` to read the public directory. A player binds with 32 random bytes and keeps that credential for subsequent sessions. Private arena creation takes a caller-chosen join code of 8 to 64 bytes and an optional passcode. Lookup admits the bound player. Creation returns the ID, seed, floor, hazard setting and port. Only the creator may change its bot floor, within the allocated budget. The lobby reserves up to eight persistent private arenas and 200 private floor bots in total. Closing a client leaves its arena and reservation in place.
+The lobby serves the site at `/` and exposes its typed entries at `/hirsel`. A player binds with 32 random bytes and keeps that credential for subsequent sessions. Private arena creation takes a caller-chosen join code of 8 to 64 bytes and an optional passcode. Lookup admits the bound player. Creation returns the ID, seed, floor, hazard setting and port. Only the creator may change its bot floor, within the allocated budget. The lobby reserves up to eight persistent private arenas and 200 private floor bots in total. Closing a client leaves its arena and reservation in place.
 
 The supplied `arena.hcfg` selects public arena 1. Provision a separate working directory for each additional arena slot (2 through 9). From the checkout, copy the real configuration and asset files into that directory.
 
@@ -58,10 +35,10 @@ The lobby serves static files and Runner wire sessions. Each lobby and arena rea
 
 ## Browser check
 
-With the lobby, workshop and public arena running, drive the game page and its SDK clients in headless Chrome or Firefox. The probe uses `hirsel call` to publish a design for its test player first. Set `HIRSEL` and `BROWNOUT_WORKSHOP` if the CLI or workshop executable live outside their usual paths. `--private` also joins a private arena created through `arenas/create` and running on its own port.
+The probe starts and stops its own `hirsel dev` session. It uses `hirsel call` to publish a design, then drives the game page in headless Chrome or Firefox. Set `HIRSEL` if the CLI is outside your path. `--private` also joins a private arena created through `arenas/create` and running on its own port.
 
 ```sh
-python3 -I tools/verify_browser.py --private CODE:PASSCODE
+python3 -I tools/verify_browser.py
 ```
 
 ## Workshop law
@@ -77,6 +54,8 @@ hirsel test workshop --exact local/workshop@1/law/two_players \
 ## Robot tools
 
 ```sh
+mkdir -p bin
+hirsel build . --locked -o bin/brownout
 bin/brownout drill
 bin/brownout drill self_right
 bin/brownout bench --bots 60 --ticks 600

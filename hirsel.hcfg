@@ -1,6 +1,17 @@
 pkg_v1.Workspace(
     members: ["lobby", "arena", "directory", "workshop", "ecu", "botapi",
         "bots/axe", "bots/bar", "bots/drum", "bots/flipper", "bots/gremlin_div", "bots/gremlin_loop", "bots/gremlin_oom", "bots/plow", "bots/wedge"],
+    dev: Some([
+        ("arena", DevPlace(workdir: Some("."), listen: Some("127.0.0.1:8097"),
+            backend_listen: Some("127.0.0.1:8098"), sdk: Some([Ts("sdk/arena")]),
+            arguments: Some([Literal("--lobby"), Peer("lobby"), Literal("--workshop"), Peer("workshop")]))),
+        ("lobby", DevPlace(workdir: Some("."), listen: Some("127.0.0.1:8080"),
+            backend_listen: Some("127.0.0.1:18080"), sdk: Some([Ts("sdk/lobby")]),
+            // End native option parsing before the forwarded workshop compiler designation.
+            arguments: Some([Literal("--")]))),
+        ("workshop", DevPlace(workdir: Some("."), listen: Some("127.0.0.1:8106"),
+            backend_listen: Some("127.0.0.1:18106"))),
+    ]),
     root_package: Some(Package(
         name: "local/brownout", version: "1.0.0", charge: ChargeV1,
         sources: [("src/tools.hirsel", "tools")],

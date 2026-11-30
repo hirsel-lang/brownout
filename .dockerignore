@@ -1,6 +1,7 @@
 .git
 **/.hirsel-core
 **/.hirsel-debug
+**/.hirsel-dev
 work
 data
 brownout

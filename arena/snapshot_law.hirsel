@@ -115,7 +115,7 @@ fn receive_page(mut a: Assembly, event: RoomEvent) -> Option[session.Snapshot] {
             a.image = None
         },
         Part(life, _, kind, _) => {
-            if a.life != Some(life) || !matches_delta(kind) {
+            if a.life != Some(life) || kind != Delta {
                 a.image = None
                 a.owner = None
             }
@@ -147,14 +147,6 @@ fn receive_page(mut a: Assembly, event: RoomEvent) -> Option[session.Snapshot] {
         _ => (),
     }
     None
-}
-
-fn matches_delta(kind: runner.PartKind) -> bool {
-    if let Delta(_) = kind {
-        true
-    } else {
-        false
-    }
 }
 
 fn join_room(access: session.Access, tasks: Tasks, address: Addr, token: Bytes) ->
@@ -214,8 +206,8 @@ fn seeded_room_image(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks, net: N
         channel.new(main.INPUT_LIMIT)
     let access = session.Access(setup: directory.arenas.Setup(id: config.id, seed,
         floor: config.floor, hazards: config.hazards), owner_key: b"test tick owner", clock,
-        random: provide.random(7004u64), net, tasks, errors: None, workshop_at: workshop.address(),
-        commands: take commands)
+        random: provide.random(7004u64), net, tasks, errors: None, lobby_at: session.loopback(8080u16),
+        workshop_at: workshop.address(), commands: take commands)
     let fixture = start_room_fixture(scratch, access, tasks)
     let address = option.unwrap(runner.fixture.status(fixture).addr)
     let mut owner = join_room(access, tasks, address, access.owner_key)
@@ -287,7 +279,8 @@ fn workshop_down_spawn(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks, net:
         channel.new(main.INPUT_LIMIT)
     let access = session.Access(setup: directory.arenas.Setup(id: config.id, seed: config.seed,
         floor: config.floor, hazards: config.hazards), owner_key: b"scenario tick", clock, random,
-        net, tasks, errors: None, workshop_at, commands: take commands)
+        net, tasks, errors: None, lobby_at: session.loopback(8080u16), workshop_at,
+        commands: take commands)
     let mut place = room_fixture(scratch, access, tasks)
     // The tick driver and the player each open a command client and a Room.
     let budget = runner.client.worker_cost(SocketWithProvider)

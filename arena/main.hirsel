@@ -134,9 +134,8 @@ pub fn saved_page(mut tx: store.Tx, t: Tables, caller: runner.Caller, take offse
     let Some(raw) = store.fetch(tx, t.checkpoint_parts, (head.tick, index)) ?=> |_| Store else {
         return Error(Store)
     }
-    let codec: std.codec.Codec[Result[SavedPage, Error]] = std.codec.of()
-    let overhead = std.codec.encoded_len(codec, Ok(SavedPage(bytes_in: list.new(), end: false))) ?=>
-        |_| Store
+    let value: Result[SavedPage, Error] = Ok(SavedPage(bytes_in: list.new(), end: false))
+    let overhead = std.codec.encoded_len(std.codec.of(), value) ?=> |_| Store
     let page_bytes = runner.reply_room(tx) - overhead
     let end = order.min(start + page_bytes, list.len(raw))
     Ok(SavedPage(bytes_in: clone(list.slice(raw, start, end)), end: offset + end - start ==

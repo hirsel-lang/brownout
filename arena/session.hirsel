@@ -6,18 +6,20 @@ pub type Access: send {
     net: Net,
     tasks: Tasks,
     errors: Option[Stderr],
+    lobby_at: Addr,
     workshop_at: Addr,
     commands: Sender[CommandRequest],
 }
 
-fn loopback(port: u16) -> Addr {
+pub fn loopback(port: u16) -> Addr {
     Addr(ip: V4(0x7f000001u32), port)
 }
 
 pub fn copy_access(access: Access) -> Access {
     Access(setup: clone(access.setup), owner_key: clone(access.owner_key), clock: access.clock,
         random: access.random, net: access.net, tasks: access.tasks, errors: access.errors,
-        workshop_at: access.workshop_at, commands: channel.sender(access.commands))
+        lobby_at: access.lobby_at, workshop_at: access.workshop_at,
+        commands: channel.sender(access.commands))
 }
 
 fn report_underfunded(a: Access, operation: String, shortage: runner.client.WorkerShortage) waits {
@@ -42,7 +44,7 @@ pub fn bind(access: Access, token: Bytes) -> Result[runner.BoundCaller, runner.B
     let credential = directory.arenas.credential(clone(token))
     let budget = runner.client.client_cost(credential)
     let mut lobby_client = runner.client.client_at(access.tasks, budget, access.net, access.clock,
-        access.random, keys, std.wsock.defaults(std.http_origin.native_origin()), loopback(8080u16),
+        access.random, keys, std.wsock.defaults(std.http_origin.native_origin()), access.lobby_at,
         b"localhost", take credential, None, 5000u64) ?=> |why| match why {
         Underfunded(shortage) => Underfunded(shortage),
         _ => Unavailable,

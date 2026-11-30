@@ -2,6 +2,7 @@
 .env.*
 .hirsel-core/
 .hirsel-debug/
+.hirsel-dev/
 work/
 brownout
 *.dwp

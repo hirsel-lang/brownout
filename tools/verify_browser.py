@@ -1,6 +1,7 @@
-"""Run the Brownout probe in a headless browser through native WebDriver."""
+"""Run the Brownout probe against a local hirsel dev session."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import secrets
@@ -12,6 +13,8 @@ import tempfile
 import time
 from http.client import HTTPConnection
 from pathlib import Path
+from queue import Empty, Queue
+from threading import Thread
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -30,6 +33,61 @@ const [source, origin, privateArena, done] = arguments;
   }
 })().then(done, (error) => done({ passed: false, messages: [], error: String(error) }));
 """
+
+ROOT = Path(__file__).resolve().parents[1]
+PLACES = {"arena", "lobby", "workshop"}
+
+
+def terminate_child(process, executable):
+    if process.poll() is None:
+        inspected = subprocess.run(["ps", "-o", "comm=", "-p", str(process.pid)],
+                                   capture_output=True, text=True, check=False)
+        if process.poll() is None and Path(inspected.stdout.strip()).name == Path(executable).name:
+            process.terminate()
+
+
+@contextmanager
+def dev_session(hirsel):
+    subprocess.run([str(ROOT / "tools/workshop-closure")], cwd=ROOT,
+                   env={**os.environ, "HIRSEL": hirsel}, check=True)
+    with subprocess.Popen([hirsel, "dev", ".", "--json", "--", f"--hirsel-compiler-worker={hirsel}"], cwd=ROOT,
+                          stdout=subprocess.PIPE, text=True) as process:
+        events = Queue()
+
+        def read_events():
+            for line in process.stdout:
+                events.put(line)
+            events.put(None)
+
+        reader = Thread(target=read_events)
+        reader.start()
+        try:
+            deadline = time.monotonic() + 300
+            places = {}
+            while places.keys() != PLACES:
+                try:
+                    line = events.get(timeout=max(0, deadline - time.monotonic()))
+                except Empty as error:
+                    missing = ", ".join(sorted(PLACES - places.keys()))
+                    raise RuntimeError(f"hirsel dev timed out waiting for {missing}") from error
+                if line is None:
+                    raise RuntimeError(f"hirsel dev exited with status {process.wait()}")
+                event = json.loads(line)
+                payload = event["payload"]
+                state = payload.get("state")
+                name = event["subject"].get("place")
+                if event["kind"] == "end" or state in {"Failed", "SdkFailed", "RestartFailed"}:
+                    raise RuntimeError(f"hirsel dev startup failed: {event}")
+                if state == "Serving" and name in PLACES:
+                    places[name] = payload["listen"]
+                    print(f"hirsel dev {name} serving at {places[name]}", flush=True)
+            yield places
+        finally:
+            terminate_child(process, hirsel)
+            status = process.wait(timeout=30)
+            reader.join()
+        if status != 0:
+            raise RuntimeError(f"hirsel dev exited with status {status}")
 
 
 class WebDriver:
@@ -79,16 +137,14 @@ class WebDriver:
             self.request("DELETE", path)
 
 
-def deploy_probe_design(token):
-    root = Path(__file__).resolve().parents[1]
-    blueprint = json.loads((root / "bots/wedge/blueprint.json").read_text(encoding="utf-8"))
+def deploy_probe_design(hirsel, listen, token):
+    blueprint = json.loads((ROOT / "bots/wedge/blueprint.json").read_text(encoding="utf-8"))
     blueprint["name"] = "Browser Probe"
-    source = (root / "bots/wedge/brain.hirsel").read_text(encoding="utf-8")
+    source = (ROOT / "bots/wedge/brain.hirsel").read_text(encoding="utf-8")
     command = [
-        os.environ.get("HIRSEL", "hirsel"),
+        hirsel,
         "call",
-        os.environ.get("BROWNOUT_WORKSHOP", str(root / "bin/workshop-place")),
-        "--url", "ws://127.0.0.1:8106/hirsel",
+        "--url", f"ws://{listen}/hirsel",
         "--credential-env", "BROWNOUT_PROBE_TOKEN",
         "--set", "cli.call_timeout_ms=60000",
         "--", "main/submit",
@@ -114,7 +170,7 @@ def check_foreign_origin(port):
             "Upgrade": "websocket",
             "Sec-WebSocket-Version": "13",
             "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
-            "Sec-WebSocket-Protocol": "hirsel.7",
+            "Sec-WebSocket-Protocol": "hirsel.8",
             "Origin": "https://foreign.invalid",
         })
         response = connection.getresponse()
@@ -127,16 +183,12 @@ def check_foreign_origin(port):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("port", nargs="?", type=int, default=8080,
-                        help="port of the local Brownout lobby; the public arena listens on 8097")
     parser.add_argument("--private", metavar="CODE:PASSCODE",
                         help="also join this private arena, created through the lobby and running")
     parser.add_argument("--driver", choices=("chromedriver", "geckodriver"),
                         help="WebDriver binary on PATH (default: first available)")
     parser.add_argument("--browser-binary", help="browser executable if outside its default location")
     args = parser.parse_args()
-    if not 1 <= args.port <= 65535:
-        parser.error("port must be between 1 and 65535")
     private = None
     if args.private:
         code, sep, passcode = args.private.partition(":")
@@ -160,34 +212,36 @@ def main():
         browser, option, flags = "firefox", "moz:firefoxOptions", ["-headless"]
         options = {"args": flags, "prefs": {"media.autoplay.default": 0}}
     if args.browser_binary:
-        options["binary"] = str(Path(args.browser_binary).resolve())
+        options["binary"] = str(Path(args.browser_binary).expanduser().resolve())
 
+    hirsel = shutil.which(os.environ.get("HIRSEL", "hirsel"))
+    if not hirsel:
+        parser.error("install hirsel or set HIRSEL to its path")
+    hirsel = str(Path(hirsel).resolve())
     source = Path(__file__).with_name("browser_probe.js").read_text(encoding="utf-8")
-    origin = "http://127.0.0.1" if args.port == 80 else f"http://127.0.0.1:{args.port}"
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         driver_port = reserved.getsockname()[1]
     token = secrets.token_hex(32)
-    for port in (args.port, 8097):
-        check_foreign_origin(port)
-    deploy_probe_design(token)
     driver = WebDriver(driver_port)
-    with tempfile.TemporaryFile() as log, subprocess.Popen(
-        [executable, f"--port={driver_port}"], stdout=log, stderr=subprocess.STDOUT,
-    ) as process:
-        try:
-            driver.wait_ready(process)
-            result = driver.run_probe({"browserName": browser, option: options}, origin, source, private, token)
-        except (OSError, RuntimeError):
-            log.seek(0)
-            print(log.read().decode(errors="replace"), file=sys.stderr, end="")
-            raise
-        finally:
-            if process.poll() is None:
-                inspected = subprocess.run(["ps", "-o", "comm=", "-p", str(process.pid)],
-                                           capture_output=True, text=True, check=False)
-                if process.poll() is None and inspected.stdout.strip() == Path(executable).name:
-                    process.terminate()
+    with dev_session(hirsel) as places:
+        origin = f"http://{places['lobby']}"
+        for name in ("lobby", "arena"):
+            port = int(places[name].rsplit(":", 1)[1])
+            check_foreign_origin(port)
+        deploy_probe_design(hirsel, places["workshop"], token)
+        with tempfile.TemporaryFile() as log, subprocess.Popen(
+            [executable, f"--port={driver_port}"], stdout=log, stderr=subprocess.STDOUT,
+        ) as process:
+            try:
+                driver.wait_ready(process)
+                result = driver.run_probe({"browserName": browser, option: options}, origin, source, private, token)
+            except (OSError, RuntimeError):
+                log.seek(0)
+                print(log.read().decode(errors="replace"), file=sys.stderr, end="")
+                raise
+            finally:
+                terminate_child(process, executable)
 
     for message in result["messages"]:
         print(message)
@@ -201,5 +255,5 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, RuntimeError) as error:
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(f"FAIL: {error}")

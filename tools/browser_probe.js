@@ -99,7 +99,7 @@ async function checkRoomGap(log) {
   }, (image) => images.push(image));
 
   const part = (gap, ...pages) => member.apply({
-    kind: { tag: 'Delta', value: false }, incarnation: [1n, 0n],
+    kind: { tag: 'Delta' }, incarnation: [1n, 0n],
     joined: [], left: [], snapshot: true, revision: 1n, gap, lost: 0,
   }, [[], pages.map((page) => [1, page, false])]);
   const head = { tag: 'Some', value: {} };

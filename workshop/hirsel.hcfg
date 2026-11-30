@@ -11,5 +11,10 @@ pkg_v1.Package(
     ],
     build: Some(Build(root_limit: Some(536870912))),
     place: Some(Place(n_place: Some(4194304))),
-    program: Some(Program(exports: Some([("replay", Export(role: Replay, function: "replay"))]), grants: Some([Dir("data/workshop"), Dir("."), Compiler, Loader("bots"), Clock, Tasks, Random, Process, Stderr, Net(Connect(cidr: "127.0.0.1/32", first_port: 8106, last_port: 8106)), Net(Listen(cidr: "127.0.0.1/32", first_port: 8106, last_port: 8106))]))),
+    program: Some(Program(exports: Some([("replay", Export(role: Replay, function: "replay"))]),
+        grants: Some([Dir("data/workshop"), Dir("."), Compiler, Loader("bots"), Clock, Tasks, Random, Process, Stderr,
+            Net(Connect(cidr: "127.0.0.1/32", first_port: 8106, last_port: 8106)),
+            Net(Listen(cidr: "127.0.0.1/32", first_port: 8106, last_port: 8106)),
+            Net(Listen(cidr: "127.0.0.1/32", first_port: 18106, last_port: 18106)),
+        ]))),
 )
