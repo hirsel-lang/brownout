@@ -28,9 +28,9 @@ COPY README.md .
 COPY --from=build /tmp/lobby-place /usr/local/bin/lobby-place
 COPY --from=build /tmp/arena-place /usr/local/bin/arena-place
 COPY --chown=nobody:nogroup web web
-COPY --from=build --chown=nobody:nogroup /tmp/sdk web/sdk
+COPY --from=build --chown=nobody:nogroup /tmp/sdk sdk
 COPY --chown=nobody:nogroup bots bots
 COPY --chown=nobody:nogroup botapi botapi
-COPY --chown=nobody:nogroup arena.hcfg .
+COPY --chown=nobody:nogroup arena.hcfg browser.hcfg .
 USER nobody
 CMD ["lobby-place"]

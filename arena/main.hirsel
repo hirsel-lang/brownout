@@ -391,8 +391,9 @@ pub fn fight_report(mut tx: store.Tx, t: Tables, caller: runner.Caller, take _ar
 pub fn register(mut r: runner.Registry[session.Access, Tables]) -> Result[(),
     runner.RegisterError] {
     session.register_room(mut r)?
-    runner.granted(mut r, code.describe(session.deployed), 2097152u64, runner.DEFAULT_STEPS)?
-    runner.granted(mut r, code.describe(session.spawn), 2097152u64, runner.DEFAULT_STEPS)?
+    let workshop_bytes = 2097152u64 + session.native_client_bytes(false)
+    runner.granted(mut r, code.describe(session.deployed), workshop_bytes, runner.DEFAULT_STEPS)?
+    runner.granted(mut r, code.describe(session.spawn), workshop_bytes, runner.DEFAULT_STEPS)?
     runner.granted(mut r, code.describe(input), 2097152u64, runner.DEFAULT_STEPS)?
     runner.transact_unrecovered(mut r, code.describe(fight_report), 8388608u64,
         runner.DEFAULT_STEPS)?

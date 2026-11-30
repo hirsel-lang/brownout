@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from http.client import HTTPConnection
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -105,6 +106,25 @@ def deploy_probe_design(token):
     print("Workshop published the probe player's custom chassis", flush=True)
 
 
+def check_foreign_origin(port):
+    connection = HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("GET", "/hirsel", headers={
+            "Connection": "Upgrade",
+            "Upgrade": "websocket",
+            "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Protocol": "hirsel.7",
+            "Origin": "https://foreign.invalid",
+        })
+        response = connection.getresponse()
+        if response.status != 403 or response.getheader("Sec-WebSocket-Accept") is not None:
+            raise RuntimeError(f"port {port} returned {response.status} to a foreign WebSocket origin")
+        print(f"Port {port} refused the foreign origin with 403 before upgrade", flush=True)
+    finally:
+        connection.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", nargs="?", type=int, default=8080,
@@ -148,6 +168,8 @@ def main():
         reserved.bind(("127.0.0.1", 0))
         driver_port = reserved.getsockname()[1]
     token = secrets.token_hex(32)
+    for port in (args.port, 8097):
+        check_foreign_origin(port)
     deploy_probe_design(token)
     driver = WebDriver(driver_port)
     with tempfile.TemporaryFile() as log, subprocess.Popen(

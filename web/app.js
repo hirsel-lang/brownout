@@ -5,13 +5,11 @@
 // that +Z is up, so wire positions and (w,x,y,z) quaternions are used as sent.
 
 import * as THREE from '/vendor/three.module.min.js';
-import { Client as LobbyClient } from '/sdk/lobby/client/live.js';
-import { MemoryStorage as LobbyMemory } from '/sdk/lobby/client/memory.js';
-import * as lobbySdk from '/sdk/lobby/entries.js';
-import { Client as ArenaClient } from '/sdk/arena/client/live.js';
-import { MemoryStorage as ArenaMemory } from '/sdk/arena/client/memory.js';
-import { signals } from '/sdk/arena/client/signals.js';
+import { Client } from '/sdk/client/live.js';
+import { MemoryStorage } from '/sdk/client/memory.js';
+import { signals } from '/sdk/client/signals.js';
 import * as arenaSdk from '/sdk/arena/entries.js';
+import * as lobbySdk from '/sdk/lobby/entries.js';
 
 // Arena vocabulary, matching arena/parts.hirsel and arena/physics.hirsel.
 const NOBODY = 0xffff;
@@ -2464,23 +2462,33 @@ function updateHum() {
 // credential binding and reconnects.
 
 const tokenBytes = () => Uint8Array.from(playerToken.match(/../g), (h) => parseInt(h, 16));
-const arenaRef = { id: 0n, port: 0 };
-const net = { lobby: null, arena: null, room: null, layout: null, generation: 0, pilot: 0 };
+const net = { lobby: null, arena: null, arenaId: 0n, layout: null, generation: 0, pilot: 0 };
 const ERR = { DENIED: 'Denied', FULL: 'Full', INVALID: 'Invalid', UNAVAILABLE: 'Unavailable' };
 
-function sessionUrl(port) {
-  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-  return `${scheme}://${location.hostname}${port ? `:${port}` : location.port ? `:${location.port}` : ''}/hirsel`;
+async function openSession(sdk, port, credential, onState) {
+  const url = new URL('/hirsel', location.href);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  if (port) url.port = port;
+  const client = await Client.open({
+    url: url.href, identity: sdk.identity, kinds: sdk.kind, wants: sdk.want,
+    storage: new MemoryStorage(), credential, onState,
+  });
+  return { ...sdk.bind(client), observe: client.observe.bind(client), close: () => client.close() };
 }
 
-async function openSession(sdk, Client, MemoryStorage, port) {
-  const client = await Client.open({
-    url: sessionUrl(port), identity: sdk.identity, kinds: sdk.kind, wants: sdk.want,
-    storage: new MemoryStorage(), credential: async () => tokenBytes(),
-    onState: (state) => { if (state === 'Backoff' || state === 'Connecting') linkText('link lost · reconnecting'); else if (state === 'Ready') linkText(''); },
-  });
-  await client.whenReady();                 // calls before Ready are refused
-  return { client, api: sdk.bind(client) };
+// Use openPlace for the lobby once a scoped-bearer issuer serves Brownout players.
+export function openLobby(credential, onState) {
+  return openSession(lobbySdk, 0, credential, onState);
+}
+
+// Remove the direct arena dial when front-place-route makes arena seats same-origin.
+export function openArena(port, credential, onState) {
+  return openSession(arenaSdk, port, credential, onState);
+}
+
+function linkState(state) {
+  if (state === 'Backoff' || state === 'Connecting') linkText('link lost · reconnecting');
+  else if (state === 'Ready') linkText('');
 }
 
 function linkText(text) { if (!roomState.rejected) $('link').textContent = text; }
@@ -2492,15 +2500,18 @@ function settled(outcome) {
   return outcome.value.value;
 }
 
-async function lobby() {
-  if (!net.lobby) net.lobby = openSession(lobbySdk, LobbyClient, LobbyMemory, 0);
-  return (await net.lobby).api;
+function lobby() {
+  net.lobby ??= openLobby(async () => tokenBytes(), linkState).catch((error) => {
+    net.lobby = null;
+    throw error;
+  });
+  return net.lobby;
 }
 
 function act(action) {
   if (!net.arena || clip) return;
   const generation = net.generation;
-  net.arena.then(({ api }) => api.call.main.input({ arena_id: arenaRef.id, action })).then((outcome) => {
+  net.arena.call.main.input({ arena_id: net.arenaId, action }).then((outcome) => {
     if (generation !== net.generation) return;
     const pilot = settled(outcome);
     if (pilot !== net.pilot) { net.pilot = pilot; findOwn(); }
@@ -2537,44 +2548,30 @@ function toSnapshot(m) {
     faults: Number(faults), ...m.latency, hz, bots, debris, events, hottest };
 }
 export function watchSnapshots(admission, onSnapshot) {
-  let room;
   let frame = null;
-  let batch = [];
-  room = admission(undefined, {
-    onMessage(from, page, direct) {
-      if (direct) return;
-      const incarnation = room.incarnation;
-      if (!batch.length) queueMicrotask(() => {
-        const pages = batch;
-        batch = [];
-        for (const [life, sender, p] of pages) {
-          if (life === undefined || life !== room.incarnation) continue;
-          if (p.head.tag === 'Some' && p.offset === 0) {
-            frame = { life, sender, image: { tick: p.tick, ...p.head.value, bots: [] } };
-          }
-          if (frame?.life !== life || frame.sender !== sender || frame.image.tick !== p.tick ||
-              frame.image.bots.length !== p.offset) {
-            frame = null;
-            continue;
-          }
-          frame.image.bots.push(...p.bots);
-          if (p.end) {
-            onSnapshot(frame.image, life);
-            frame = null;
-          }
-        }
-      });
-      batch.push([incarnation, from, page]);
-    },
-    // The SDK reports the Part's gap after its messages. Clear the previous
-    // partial image before consuming any of those messages.
+  const room = admission(undefined, {
     onGap() { frame = null; },
-    onPeers(_peers, change) {
-      if (change.renewed) frame = null;
+    onMessage(sender, page, direct) {
+      const life = room.incarnation;
+      if (direct || life === undefined) return;
+      if (page.head.tag === 'Some' && page.offset === 0) {
+        frame = { life, sender, image: { tick: page.tick, ...page.head.value, bots: [] } };
+      }
+      if (frame?.life !== life || frame.sender !== sender || frame.image.tick !== page.tick ||
+          frame.image.bots.length !== page.offset) {
+        frame = null;
+        return;
+      }
+      frame.image.bots.push(...page.bots);
+      if (page.end) {
+        const { image } = frame;
+        frame = null;
+        onSnapshot(image, life);
+      }
     },
   });
-  return room;
 }
+
 const rate = { tick: 0, at: null };
 
 function onSnapshot(s) {
@@ -2655,9 +2652,9 @@ function switchArena(code, passcode = '') {
 function leaveArena() {
   net.generation++;
   const arena = net.arena;
-  net.arena = null; net.room = null; net.layout = null; net.pilot = 0;
+  net.arena = null; net.layout = null; net.pilot = 0;
   custom.id = -1; custom.name = '';
-  if (arena) arena.then(({ client }) => client.close(), () => {});
+  if (arena) void arena.close();
   onOwn(NOBODY); me.ecu = null;
   live.buf.length = 0; live.fired = -1; live.offset = null; rate.at = null;
   held.clear(); mouseBits = 0;
@@ -2679,27 +2676,31 @@ async function connect() {
   }
   if (generation !== net.generation) return;
   onArenaInfo(seat);
-  arenaRef.id = seat.arena.id; arenaRef.port = seat.arena.port;
-  net.arena = openSession(arenaSdk, ArenaClient, ArenaMemory, seat.arena.port);
-  let session;
-  try { session = await net.arena; } catch (err) {
+  net.arenaId = seat.arena.id;
+  let api;
+  try {
+    api = await openArena(seat.arena.port, async () => tokenBytes(), (state) => {
+      if (generation === net.generation) linkState(state);
+    });
+  } catch (err) {
     if (generation !== net.generation) return;
     console.warn('brownout: arena', err.message);
-    net.arena = null;
     linkText('arena unavailable · retrying');
     setTimeout(() => { if (generation === net.generation) connect(); }, 1500);
     return;
   }
-  if (generation !== net.generation) return;
-  const { client, api } = session;
-  linkText('');
+  if (generation !== net.generation) {
+    await api.close();
+    return;
+  }
+  net.arena = api;
   net.layout = api.subscribeDecoded.session.layout(undefined);
-  signals(client).track(net.layout, (sub) => {
+  signals(api).track(net.layout, (sub) => {
     const v = sub.value();
     if (generation === net.generation && v.tag === 'Ready') onLayout(v.value);
   });
   let imageLife;
-  net.room = watchSnapshots(api.room.session.admission, (message, life) => {
+  watchSnapshots(api.room.session.admission, (message, life) => {
     if (generation !== net.generation || net.layout.value().tag !== 'Ready') return;
     if (imageLife !== life) {
       live.buf.length = 0; live.fired = -1; live.offset = null; rate.at = null;
@@ -2737,8 +2738,8 @@ function onLayout(l) {
 async function refreshCustom() {
   if (!net.arena) return;
   const generation = net.generation;
+  const api = net.arena;
   try {
-    const { api } = await net.arena;
     const published = settled(await api.call.session.deployed(undefined));
     if (generation !== net.generation) return;
     const name = published.tag === 'Some' ? published.value : '';
@@ -2970,10 +2971,10 @@ async function dropIn(d) {
   if (clip) exitReplay();
   if (!net.arena) return;
   const generation = net.generation;
+  const api = net.arena;
   try {
-    const { api } = await net.arena;
     const premade = d && !isCustom(d) ? { tag: 'Some', value: d.id } : { tag: 'None' };
-    const pilot = settled(await api.call.session.spawn({ arena_id: arenaRef.id, premade }));
+    const pilot = settled(await api.call.session.spawn({ arena_id: net.arenaId, premade }));
     if (generation !== net.generation) return;
     net.pilot = pilot;
     me.asked = d?.id ?? -1;

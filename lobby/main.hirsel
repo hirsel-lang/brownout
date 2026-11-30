@@ -16,29 +16,6 @@ fn asset(path: Bytes) -> Option[std.wsock.Asset] {
             }))
         }
     }
-    // The browser clients `hirsel sdk ts` generates for the arena and the lobby.
-    for place in["arena", "lobby"] {
-        for module in["codec.js", "entries.js", "place.js", "client/bindings.js",
-            "client/browser.js", "client/client-api.js", "client/credit.js", "client/delivery.js",
-            "client/durable-browser.js", "client/event.js", "client/image.js", "client/inbox.js",
-            "client/kernel.js", "client/lanes.js", "client/live.js", "client/memory.js",
-            "client/outcome.js", "client/persistence.js", "client/publication.js",
-            "client/publication-driver.js", "client/recovery-driver.js", "client/room.js",
-            "client/signals.js", "client/state.js", "client/subscriptions.js",
-            "client/http-subscribe.js", "client/protocol/codec.js", "client/protocol/frame.js",
-            "client/protocol/step.js"] {
-            let mut route = string.from("/sdk/")
-            string.push(mut route, place)
-            string.push(mut route, "/")
-            string.push(mut route, module)
-            if path == string.as_bytes(route) {
-                let mut file = string.from("web")
-                string.push(mut file, route)
-                return Some(std.wsock.Asset(name: take file,
-                    content_type: "text/javascript; charset=utf-8"))
-            }
-        }
-    }
     if path == b"/abi.hirsel" {
         return Some(std.wsock.Asset(name: "botapi/abi.hirsel", content_type: "text/plain"))
     }
@@ -106,9 +83,19 @@ pub fn main(data: Dir, web: Dir, net: Net, clock: Clock, random: Random, tasks: 
     runner.main(args, process, errors, tasks, clock, code.describe(directory.arenas.register),
         code.describe(directory.arenas.schema), scoped fn(take stop: Receiver[()]) -> Result[
         runner.Ended, runner.MainError] waits {
-        let mut session = runner.wire_defaults(1048576u64)
+        let origin = match directory.arenas.browser_origin(web) {
+            Ok(take policy) => take policy,
+            Error(why) => {
+                let mut line = string.from("lobby: browser.hcfg: ")
+                string.push(mut line, why)
+                string.push(mut line, "\n")
+                let _ = stderr.write(errors, line)
+                return Error(Usage(Exit(status: 2u8)))
+            },
+        }
+        let mut session = runner.wire_defaults(1048576u64, take origin)
         session.n_pool = 67108864u64
-        session.site = Some(std.wsock.Site(dir: web, find: asset))
+        session.site = Some(std.wsock.Site(dir: web, find: asset, sdk: true))
         let grants: runner.Grants[(), directory.arenas.Tables, ()] = runner.Grants(attempt: None,
             call: None, claim: None, bind: Some(runner.Mint(seed: (), mint: mint,
             mint_bytes: 4096u64, mint_steps: runner.DEFAULT_STEPS)))

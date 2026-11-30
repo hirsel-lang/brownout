@@ -1,11 +1,8 @@
 // The WebDriver runner imports this module on the local Brownout lobby origin.
 const sdk = (path) => import(new URL(path, location.origin).href);
-const lobbySdk = await sdk('/sdk/lobby/entries.js');
-const arenaSdk = await sdk('/sdk/arena/entries.js');
-const LobbyRuntime = { ...(await sdk('/sdk/lobby/client/live.js')), ...(await sdk('/sdk/lobby/client/memory.js')) };
-const ArenaRuntime = { ...(await sdk('/sdk/arena/client/live.js')), ...(await sdk('/sdk/arena/client/memory.js')) };
-const { signals } = await sdk('/sdk/arena/client/signals.js');
-const { watchSnapshots } = await sdk('/app.js');
+const { signals } = await sdk('/sdk/client/signals.js');
+const { RoomMember } = await sdk('/sdk/client/room.js');
+const { openArena, openLobby, watchSnapshots } = await sdk('/app.js');
 
 function fail(message, detail) {
   throw new Error(detail === undefined ? message : `${message}\n${typeof detail === 'string' ? detail : JSON.stringify(detail, (_, v) => (typeof v === 'bigint' ? `${v}n` : v), 2)}`);
@@ -22,9 +19,14 @@ async function checkAssets(log) {
     '/', '/app.js', '/style.css', '/vendor/three.module.min.js',
     '/vendor/three.core.min.js', '/abi.hirsel', '/src/wedge.hirsel',
     '/src/plow.hirsel', '/src/axe.hirsel', '/blueprint/axe.json', '/blueprint/drum.json',
-    '/sdk/lobby/entries.js', '/sdk/lobby/client/kernel.js', '/sdk/arena/entries.js', '/sdk/arena/codec.js',
     ...Object.values(MUSIC),
   ];
+  for (const name of ['lobby', 'arena', 'client']) {
+    const base = '/sdk/' + name + '/';
+    const manifest = await fetch(base + 'modules.json');
+    ok(manifest.ok, 'GET ' + base + 'modules.json');
+    paths.push(...(await manifest.json()).map((file) => base + file));
+  }
   for (const path of paths) {
     const res = await fetch(path);
     const body = await res.arrayBuffer();
@@ -79,17 +81,8 @@ async function checkMusic(log) {
 // ---------------------------------------------------------------- arenas
 
 // One player identity for the whole probe, as the page keeps one in localStorage.
-const credential = Uint8Array.from(localStorage.getItem("brownout_token").match(/../g), (h) => parseInt(h, 16));
-
-async function open(runtime, entries, url, sessions) {
-  const client = await runtime.Client.open({
-    url, identity: entries.identity, kinds: entries.kind, wants: entries.want,
-    storage: new runtime.MemoryStorage(), credential: async () => credential,
-  });
-  sessions.push(client);
-  await client.whenReady();
-  return { client, api: entries.bind(client) };
-}
+const token = Uint8Array.from(localStorage.getItem('brownout_token').match(/../g), (h) => parseInt(h, 16));
+const credential = async () => token;
 
 function settled(outcome, what) {
   ok(outcome.tag === 'Returned', `${what}: ${outcome.tag}`, outcome);
@@ -97,17 +90,40 @@ function settled(outcome, what) {
   return outcome.value.value;
 }
 
-const wsUrl = (port) => `ws://${location.hostname}:${port}/hirsel`;
+async function checkRoomGap(log) {
+  const images = [];
+  let member;
+  watchSnapshots((_args, handlers) => {
+    member = new RoomMember({}, handlers, {}, { handle: 0, active: true });
+    return member;
+  }, (image) => images.push(image));
+
+  const part = (gap, ...pages) => member.apply({
+    kind: { tag: 'Delta', value: false }, incarnation: [1n, 0n],
+    joined: [], left: [], snapshot: true, revision: 1n, gap, lost: 0,
+  }, [[], pages.map((page) => [1, page, false])]);
+  const head = { tag: 'Some', value: {} };
+  const tail = { tag: 'None' };
+  part(0, { tick: 1n, head, offset: 0, bots: [1], end: false });
+  part(1, { tick: 1n, head: tail, offset: 1, bots: [2], end: true },
+    { tick: 2n, head, offset: 0, bots: [3], end: false });
+  part(0, { tick: 2n, head: tail, offset: 1, bots: [4], end: true });
+  await Promise.resolve();
+  ok(images.length === 1 && images[0].tick === 2n && images[0].bots.join(',') === '3,4',
+    'Room gap must discard the interrupted image and accept the next head in the same Part', images);
+  log('Room gap: discarded the interrupted image and assembled the next complete image');
+}
 
 // Admit through the lobby, open the arena's session, read its layout and
 // watch its Room. Returns what was seen after `drive` finishes.
 async function watchArena({ log, lobby, sessions, label, join, drive }) {
   const seat = settled(await lobby.call.arenas.lookup(join), `${label}: lookup`);
-  const arena = await open(ArenaRuntime, arenaSdk, wsUrl(seat.arena.port), sessions);
+  const arena = await openArena(seat.arena.port, credential);
+  sessions.push(arena);
   log(`${label}: lobby admitted arena ${seat.arena.id} "${seat.arena.name}" on port ${seat.arena.port}, owner ${seat.owner}`);
   const layout = await new Promise((resolve, reject) => {
-    const handle = arena.api.subscribeDecoded.session.layout(undefined);
-    signals(arena.client, reject).track(handle, (sub) => {
+    const handle = arena.subscribeDecoded.session.layout(undefined);
+    signals(arena, reject).track(handle, (sub) => {
       const v = sub.value();
       if (v.tag === 'Ready') resolve(v.value);
     });
@@ -117,7 +133,7 @@ async function watchArena({ log, lobby, sessions, label, join, drive }) {
   ok(premades.join(',') === 'wedge,flipper,drum,bar,axe,plow', `${label}: unexpected premade roster`, premades);
   ok((layout.hazards.length > 0) === seat.arena.hazards, `${label}: hazard pits disagree with the lobby`, layout.hazards);
   const snaps = [];
-  watchSnapshots(arena.api.room.session.admission, (m) => snaps.push({ at: performance.now(), m }));
+  watchSnapshots(arena.room.session.admission, (m) => snaps.push({ at: performance.now(), m }));
   const result = await drive({ arena, snaps, seat });
   return { seat, layout, snaps, ...result };
 }
@@ -126,8 +142,8 @@ async function checkPublic({ log, lobby, sessions }) {
   const seen = await watchArena({
     log, lobby, sessions, label: 'public', join: { code: '', passcode: '' },
     drive: async ({ arena, snaps, seat }) => {
-      const input = async (action) => settled(await arena.api.call.main.input({ arena_id: seat.arena.id, action }), `input ${action.tag}`);
-      const pilot = settled(await arena.api.call.session.spawn({
+      const input = async (action) => settled(await arena.call.main.input({ arena_id: seat.arena.id, action }), `input ${action.tag}`);
+      const pilot = settled(await arena.call.session.spawn({
         arena_id: seat.arena.id, premade: { tag: 'Some', value: 1 },
       }), 'public: spawn premade');
       const driveUntil = performance.now() + 3000;
@@ -192,7 +208,7 @@ async function checkPrivate({ log, lobby, sessions, code, passcode }) {
     log, lobby, sessions, label: 'private', join: { code, passcode },
     drive: async ({ arena, snaps, seat }) => {
       ok(seat.arena.id !== 1n, 'private: the lobby admitted the public arena', seat);
-      const refused = await arena.api.call.main.input({ arena_id: 1n, action: { tag: 'Withdraw' } });
+      const refused = await arena.call.main.input({ arena_id: 1n, action: { tag: 'Withdraw' } });
       ok(refused.tag === 'Returned' && refused.value.tag === 'Error' && refused.value.value.tag === 'WrongArena', 'private: input for another arena must be refused', refused);
       await sleep(2500);
       return {};
@@ -221,13 +237,15 @@ export async function runProbe(privateArena) {
   try {
     await checkAssets(log);
     await checkMusic(log);
-    const lobby = (await open(LobbyRuntime, lobbySdk, new URL('/hirsel', location.origin.replace(/^http/, 'ws')).href, sessions)).api;
+    await checkRoomGap(log);
+    const lobby = await openLobby(credential);
+    sessions.push(lobby);
     await checkPublic({ log, lobby, sessions });
     if (privateArena) await checkPrivate({ log, lobby, sessions, ...privateArena });
     return { passed: true, messages };
   } catch (error) {
     return { passed: false, messages, error: String(error) };
   } finally {
-    for (const client of sessions) client.close();
+    await Promise.all(sessions.map((session) => session.close()));
   }
 }

@@ -5,6 +5,7 @@ type Runtime: send {
     clock: Clock,
     random: Random,
     net: Net,
+    tasks: Tasks,
     keys: List[Bytes],
     writer: Bytes,
 }
@@ -108,8 +109,9 @@ pub fn compile_error(take problem: compiler.CompileError) -> game.workshop.Reply
 }
 
 fn connect_writer(a: Runtime) -> Result[runner.client.Client, runner.client.CallError] waits {
-    runner.client.client_at(a.net, a.clock, a.random, a.keys, std.wsock.defaults(), game.workshop.address(),
-        b"localhost", Some(clone(a.writer)), None, 5000u64)
+    runner.client.client_at(a.tasks, a.net, a.clock, a.random, a.keys, std.wsock.defaults(
+        std.http_origin.native_origin()), game.workshop.address(), b"localhost",
+        directory.arenas.credential(clone(a.writer)), None, 5000u64)
 }
 
 fn select_design(a: Runtime, owner: Bytes) -> Result[Option[game.workshop.Fit], String] waits {
@@ -305,7 +307,8 @@ pub fn main(data: Dir, assets: Dir, c: Compiler, bots: Loader, net: Net, clock: 
         host.random(random, mut writer)
         let (to, inbox): (Sender[game.workshop.Job], Receiver[game.workshop.Job]) = channel.new(32u64)
         let owner = task.spawn(tasks, bytes 33554432u64, (Runtime(compiler: c, loader: bots, assets,
-            clock, random, net, keys: take keys, writer: clone(writer)), take inbox), workshop)
+            clock, random, net, tasks, keys: take keys, writer: clone(writer)), take inbox),
+            workshop)
         let mut allowed = runner.triggers.empty_entries()
         result.unwrap(runner.triggers.allow(mut allowed, result.unwrap(runner.triggers.granted(
             code.describe(submit)))))
@@ -320,7 +323,7 @@ pub fn main(data: Dir, assets: Dir, c: Compiler, bots: Loader, net: Net, clock: 
         let grants: runner.Grants[game.workshop.Access, entries.Tables, game.workshop.Access] = runner.Grants(attempt: None,
             call: Some(take call), claim: None, bind: Some(runner.Mint(seed: take grant, mint: mint,
             mint_bytes: 65536u64, mint_steps: runner.DEFAULT_STEPS)))
-        let mut session = runner.wire_defaults(1048576u64)
+        let mut session = runner.wire_defaults(1048576u64, std.http_origin.native_origin())
         session.n_pool = 67108864u64
         session.n_granted = 8388608u64
         let mut sizes = store.default_settings()

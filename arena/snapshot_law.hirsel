@@ -23,15 +23,17 @@ fn scenario_bind(access: session.Access, token: Bytes) -> Result[runner.BoundCal
 
 fn room_fixture(scratch: Dir, access: session.Access, tasks: Tasks) -> runner.PlaceConfig[
     session.Access, main.Tables, session.Access] {
-    let mut wire = runner.wire_defaults(1048576u64)
-    wire.n_pool = 67108864u64
-    wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 4u64, 1u64, 1u32, 0u64))
-    wire.n_granted = 4194304u64
+    let mut wire = runner.wire_defaults(1048576u64, std.http_origin.native_origin())
+    let owners = 4u64
+    let client_bytes = session.native_client_bytes(false)
+    wire.n_pool = 67108864u64 - owners * client_bytes
+    wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, owners, 1u64, 1u32, 0u64))
+    wire.n_granted = 4194304u64 + client_bytes
     let grants = session.grants(access, 65536u64)
     runner.PlaceConfig(backing: runner.temp_backing(scratch), sizes: store.default_settings(),
         selection: Current(0u64), place: code.describe(main.register), n_place: main.PLACE_BYTES,
         on_migrate: None, schema: code.describe(main.schema), session: take wire,
-        max_sessions: 4u64, proxies: list.new(), publisher_bytes: Some(8388608u64), listen: Tcp(
+        max_sessions: owners, proxies: list.new(), publisher_bytes: Some(8388608u64), listen: Tcp(
         Addr(ip: V4(0x7f000001u32), port: 0u16)), net: access.net, tasks, clock: access.clock,
         random: access.random, stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64), wire: Some(
         runner.wire(code.describe(scenario_bind), 1048576u64, runner.DEFAULT_STEPS)), grants: Some(
@@ -161,8 +163,9 @@ fn join_room(access: session.Access, tasks: Tasks, address: Addr, token: Bytes) 
     let joined: Result[runner.room_client.Room[session.SnapshotPage],
         runner.room_client.RoomError] = runner.room_client.join(runner.room_client.Dial(tasks,
         net: access.net, address, clock: access.clock, random: access.random, keys: take keys,
-        token: Some(clone(token)), socket: std.wsock.defaults(), entry: 0u32, arg: list.new(),
-        within_ms: 5000u64, idle_ms: 30000u64))
+        credential: directory.arenas.credential(clone(token)), socket: std.wsock.defaults(
+        std.http_origin.native_origin()), entry: 0u32, arg: list.new(), within_ms: 5000u64,
+        idle_ms: 30000u64))
     let mut room = result.unwrap(take joined)
     let mut incoming: List[RoomEvent] = list.new()
     while runner.room_client.member(room).roster.revision == None {
@@ -205,7 +208,7 @@ fn seeded_room_image(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks, net: N
         channel.new(main.INPUT_LIMIT)
     let access = session.Access(setup: directory.arenas.Setup(id: config.id, seed,
         floor: config.floor, hazards: config.hazards), owner_key: b"test tick owner", clock,
-        random: provide.random(7004u64), net, workshop_at: workshop.address(),
+        random: provide.random(7004u64), net, tasks, workshop_at: workshop.address(),
         commands: take commands)
     let fixture = start_room_fixture(scratch, access, tasks)
     let address = option.unwrap(runner.fixture.status(fixture).addr)
@@ -278,9 +281,10 @@ fn workshop_down_spawn(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks, net:
         channel.new(main.INPUT_LIMIT)
     let access = session.Access(setup: directory.arenas.Setup(id: config.id, seed: config.seed,
         floor: config.floor, hazards: config.hazards), owner_key: b"scenario tick", clock, random,
-        net, workshop_at, commands: take commands)
+        net, tasks, workshop_at, commands: take commands)
     let mut place = room_fixture(scratch, access, tasks)
-    place.session.n_pool = 58720256u64
+    // Leave room in the same test root for the native clients' credential and socket tasks.
+    place.session.n_pool -= 12u64 * 1048576u64
     let fixture = result.unwrap(runner.fixture.start(take place, 5000u64))
     let status = result.unwrap(runner.status_root())
     let ready = runner.fixture.status(fixture)
@@ -290,8 +294,19 @@ fn workshop_down_spawn(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks, net:
         access: session.copy_access(access), tasks, config: clone(config), commands: take pending),
         session.drive)
     let keys = result.unwrap(runner.client.entry_keys(code.describe(main.register)))
-    let mut player = result.unwrap(runner.client.client_at(net, clock, random, keys,
-        std.wsock.defaults(), address, b"localhost", Some(b"scenario player"), None, 5000u64))
+    let mut player = match runner.client.client_at(tasks, net, clock, random, keys,
+        std.wsock.defaults(std.http_origin.native_origin()), address, b"localhost",
+        directory.arenas.credential(b"scenario player"), None, 5000u64) {
+        Ok(take client) => take client,
+        Error(Full(capacity)) => {
+            let mut detail = string.from("player connection bytes requested ")
+            string.push_u64(mut detail, capacity.requested)
+            string.push(mut detail, ", available ")
+            string.push_u64(mut detail, capacity.available)
+            fail(take detail)
+        },
+        Error(_) => fail("player connection failed"),
+    }
     let mut watcher = join_room(access, tasks, address, b"scenario player")
     let mut a = empty_image()
     let before = next_image(mut watcher, mut a)

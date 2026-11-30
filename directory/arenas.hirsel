@@ -93,6 +93,31 @@ fn digest(value: Bytes) -> Bytes {
     take hashed
 }
 
+type Config: codec {
+    origins: List[String],
+}
+
+pub fn browser_origin(root: Dir) -> Result[std.http_origin.OriginPolicy, String] waits {
+    let raw = std.file.read_bounded(root, "browser.hcfg", 4096u64) ?=> |_error|
+        "cannot read within 4096 bytes"
+    let witness: std.data.Witness[Config] = std.data.witness("browser")
+    let config = std.data.decode(witness, raw, std.data.Limits(input_bytes: 4096, depth: 8,
+        nodes: 32, collection: 16, decoded_bytes: 4096, comparison_bytes: 4096,
+        diagnostics: 4)) ?=> |_error| "invalid browser configuration"
+    let Config(origins: take origins) = take config
+    if list.len(origins) == 0 {
+        return Error("must list at least one origin")
+    }
+    Ok(std.http_origin.origin_policy(take origins, false) ?=> |_error|
+        "invalid serialized origin")
+}
+
+pub fn credential(take token: Bytes) -> runner.credential.Credential {
+    Provider(fn() -> Option[Bytes] {
+        Some(clone(token))
+    })
+}
+
 pub fn player(token: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] {
     if list.len(token) != 32u64 {
         return Error(Rejected)

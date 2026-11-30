@@ -13,11 +13,11 @@ hirsel build workshop --locked -o bin/workshop-place
 hirsel build lobby --locked -o bin/lobby-place
 hirsel build arena --locked -o bin/arena-place
 hirsel build . --locked -o bin/brownout
-hirsel sdk ts arena --locked -o web/sdk/arena
-hirsel sdk ts lobby --locked -o web/sdk/lobby
+hirsel sdk ts arena --locked -o sdk/arena
+hirsel sdk ts lobby --locked -o sdk/lobby
 ```
 
-The browser talks to both Places through the clients `hirsel sdk ts` generates into `web/sdk/`, which the lobby serves at `/sdk/`. They are build output and not committed: each binds the exact release identity of its Place, and the client refuses a session whose identity differs, so regenerate them whenever the arena or lobby changes.
+The lobby reads the generated manifests in `sdk/` to serve both Place bindings and their shared browser client at `/sdk/`. Regenerate the bindings whenever the arena or lobby changes. When upgrading the SDK runtime, generate both bindings under a fresh `sdk/` directory.
 
 For a container build, supply the same installed toolchain with `docker build --build-context hirsel-toolchain="$HIRSEL_PREFIX" -t brownout .`.
 
@@ -48,13 +48,13 @@ The supplied `arena.hcfg` selects public arena 1. Provision a separate working d
 
 ```sh
 mkdir -p instances/arena-2/data/arena
-cp arena.hcfg instances/arena-2/
+cp arena.hcfg browser.hcfg instances/arena-2/
 cp -RL bots instances/arena-2/
 ```
 
 Set the ID, seed, floor and hazard setting in the new `arena.hcfg` to the values returned by creation. Start the arena executable with that directory as its working directory. Each instance listens on port 8096 plus its ID and checks the bound player and assignment against the lobby on loopback. Its tick owner advances the world in memory at 60 Hz and sends a complete image through the watch-only Room every third tick. Each image carries the tick and design revision. A watcher that joins or misses pages takes the next complete image from one Room incarnation. Store checkpoints the world at 1 Hz and when roster, floor or results change. A restart resumes that checkpoint with its PCG stream and ECU memory. Up to one second of simulation and uncheckpointed driving inputs may be lost. The premade design revision binds the roster and the linked brain code.
 
-The lobby serves static files and Runner wire sessions. The page admits the player through the lobby's `arenas/lookup`, then opens a session on the arena's own port, reads its `session/layout` query and watches the `session/admission` Room for snapshots. Driving inputs go to `main/input`. Spawn requests go to `session/spawn`, which returns the pilot number carried in the bot's pose. The workshop selects the caller's published design when they request a custom spawn. The arena checkpoints that chassis, its ECU generation and its memory with the physics state. Respawn to drive a new publication. If the workshop cannot answer in time, it refuses the spawn and the arena keeps ticking. A custom ECU that misses its frame leaves its memory intact and idles for that step. The public MCP mount is pending.
+The lobby serves static files and Runner wire sessions. Each lobby and arena reads `browser.hcfg` at startup. It lists the permitted page origins, including the local lobby and `https://brownout.hirsel.ai`. Native Runner clients may omit the `Origin` header. The page admits the player through the lobby's `arenas/lookup`, then opens a session on the arena's own port, reads its `session/layout` query and watches the `session/admission` Room for snapshots. Driving inputs go to `main/input`. Spawn requests go to `session/spawn`, which returns the pilot number carried in the bot's pose. The workshop selects the caller's published design when they request a custom spawn. The arena checkpoints that chassis, its ECU generation and its memory with the physics state. Respawn to drive a new publication. If the workshop cannot answer in time, it refuses the spawn and the arena keeps ticking. A custom ECU that misses its frame leaves its memory intact and idles for that step. The public MCP mount is pending.
 
 ## Browser check
 

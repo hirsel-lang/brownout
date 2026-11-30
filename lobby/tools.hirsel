@@ -1,6 +1,7 @@
 pub type App: send {
     assets: Dir,
     net: Net,
+    tasks: Tasks,
     clock: Clock,
     random: Random,
     workshop_keys: List[Bytes],
@@ -23,15 +24,16 @@ pub fn verify(token: Option[String], app: App) -> Option[Player] {
     if let Error(_) = directory.arenas.player(raw) {
         return None
     }
-    Some(Player(token: take raw, app: App(assets: app.assets, net: app.net, clock: app.clock,
-        random: app.random, workshop_keys: clone(app.workshop_keys), arena_keys: clone(
-        app.arena_keys))))
+    Some(Player(token: take raw, app: App(assets: app.assets, net: app.net, tasks: app.tasks,
+        clock: app.clock, random: app.random, workshop_keys: clone(app.workshop_keys),
+        arena_keys: clone(app.arena_keys))))
 }
 
 fn connect(player: Player, address: Addr, keys: List[Bytes]) -> Result[runner.client.Client,
     runner.client.CallError] waits {
-    runner.client.client_at(player.app.net, player.app.clock, player.app.random, keys,
-        std.wsock.defaults(), address, b"localhost", Some(clone(player.token)), None, 5000u64)
+    runner.client.client_at(player.app.tasks, player.app.net, player.app.clock, player.app.random,
+        keys, std.wsock.defaults(std.http_origin.native_origin()), address, b"localhost",
+        directory.arenas.credential(clone(player.token)), None, 5000u64)
 }
 
 type Empty: codec + send {}

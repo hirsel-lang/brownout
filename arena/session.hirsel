@@ -4,6 +4,7 @@ pub type Access: send {
     clock: Clock,
     random: Random,
     net: Net,
+    tasks: Tasks,
     workshop_at: Addr,
     commands: Sender[CommandRequest],
 }
@@ -14,8 +15,8 @@ fn loopback(port: u16) -> Addr {
 
 pub fn copy_access(access: Access) -> Access {
     Access(setup: clone(access.setup), owner_key: clone(access.owner_key), clock: access.clock,
-        random: access.random, net: access.net, workshop_at: access.workshop_at,
-        commands: channel.sender(access.commands))
+        random: access.random, net: access.net, tasks: access.tasks,
+        workshop_at: access.workshop_at, commands: channel.sender(access.commands))
 }
 
 pub fn mint(access: Access, _t: main.Tables, _arg: ()) -> Result[Access, Capacity] {
@@ -30,9 +31,9 @@ pub fn bind(access: Access, token: Bytes) -> Result[runner.BoundCaller, runner.B
     let player = directory.arenas.player(token)?
     let keys = runner.client.entry_keys(code.describe(
         directory.arenas.register)) ?=> |_| Unavailable
-    let mut lobby_client = runner.client.client_at(access.net, access.clock, access.random, keys,
-        std.wsock.defaults(), loopback(8080u16), b"localhost", Some(clone(token)), None,
-        5000u64) ?=> |_| Unavailable
+    let mut lobby_client = runner.client.client_at(access.tasks, access.net, access.clock,
+        access.random, keys, std.wsock.defaults(std.http_origin.native_origin()), loopback(8080u16),
+        b"localhost", directory.arenas.credential(clone(token)), None, 5000u64) ?=> |_| Unavailable
     let allowed = runner.client.call(mut lobby_client, runner.client.unrecovered_entry(
         code.describe(directory.arenas.admitted)), access.setup.id, 5000u32)
     runner.client.close(take lobby_client)
@@ -145,6 +146,12 @@ pub fn deployed(a: Access, player: runner.Caller, take _arg: ()) ->
     })
 }
 
+pub fn native_client_bytes(credentialed: bool) -> u64 {
+    // Runner reserves a reader and writer, plus a worker for a credential provider.
+    let tasks = if credentialed { 3u64 } else { 2u64 }
+    tasks * option.unwrap(charge.task(bytes[()], 1048576u64))
+}
+
 fn own_design(a: Access, player: runner.Caller) -> Result[Option[workshop.Fit], main.Error] waits {
     if player.issuer != main.ADMIN && player.issuer != directory.arenas.PLAYER {
         return Error(Forbidden)
@@ -152,8 +159,9 @@ fn own_design(a: Access, player: runner.Caller) -> Result[Option[workshop.Fit], 
     let entry = runner.client.granted_entry(code.describe(workshop.select))
     let mut keys: List[Bytes] = list.new()
     list.push(mut keys, runner.client.entry_key(entry))
-    let mut client = runner.client.client_at(a.net, a.clock, a.random, keys, std.wsock.defaults(),
-        a.workshop_at, b"localhost", Some(b""), None, 500u64) ?=> |_| Workshop
+    let mut client = runner.client.client_at(a.tasks, a.net, a.clock, a.random, keys,
+        std.wsock.defaults(std.http_origin.native_origin()), a.workshop_at, b"localhost", Anonymous,
+        None, 500u64) ?=> |_| Workshop
     let reply = runner.client.call(mut client, entry, clone(player.subject), 500u32)
     runner.client.close(take client)
     match take reply {
@@ -189,8 +197,9 @@ fn execute_work(take worker: EcuWorker) waits {
         if host.mono_ns(a.clock) >= job.due { continue }
         let mut client = match replace(mut connected, None) {
             Some(take existing) => take existing,
-            None => match runner.client.client_at(a.net, a.clock, a.random, keys,
-                std.wsock.defaults(), a.workshop_at, b"localhost", Some(b""), None, 100u64) {
+            None => match runner.client.client_at(a.tasks, a.net, a.clock, a.random, keys,
+                std.wsock.defaults(std.http_origin.native_origin()), a.workshop_at, b"localhost",
+                Anonymous, None, 100u64) {
                 Ok(take opened) => take opened,
                 Error(_) => continue,
             },
@@ -281,11 +290,12 @@ pub fn drive(take job: Driver) -> bool waits {
     }
     let keys = result.unwrap(runner.client.entry_keys(code.describe(main.register)))
     let dial = runner.room_client.Dial(tasks: job.tasks, net: a.net, address, clock: a.clock,
-        random: a.random, keys: clone(keys), token: Some(clone(a.owner_key)),
-        socket: std.wsock.defaults(), entry: 0u32, arg: list.new(), within_ms: 5000u64,
-        idle_ms: 30000u64)
-    let Ok(take conn) = runner.client.client_at(a.net, a.clock, a.random, keys,
-        std.wsock.defaults(), address, b"localhost", Some(clone(a.owner_key)), None, 5000u64) else {
+        random: a.random, keys: clone(keys), credential: directory.arenas.credential(clone(
+        a.owner_key)), socket: std.wsock.defaults(std.http_origin.native_origin()), entry: 0u32,
+        arg: list.new(), within_ms: 5000u64, idle_ms: 30000u64)
+    let Ok(take conn) = runner.client.client_at(a.tasks, a.net, a.clock, a.random, keys,
+        std.wsock.defaults(std.http_origin.native_origin()), address, b"localhost",
+        directory.arenas.credential(clone(a.owner_key)), None, 5000u64) else {
         return false
     }
     let mut client = take conn
