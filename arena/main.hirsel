@@ -118,11 +118,6 @@ pub type SavedPage: codec + send {
     end: bool,
 }
 
-const SAVED_PAGE_REPLY_MAX: u64 = 52376u64
-
-// A Returned row adds 32 bytes. The Result tag, byte count and end flag add nine more.
-const SAVED_PAGE_BYTES: u64 = SAVED_PAGE_REPLY_MAX - 41u64
-
 pub fn saved_page(mut tx: store.Tx, t: Tables, caller: runner.Caller, take offset: u64) -> Result[
     SavedPage, Error] {
     if caller.issuer != TICK_OWNER {
@@ -139,7 +134,11 @@ pub fn saved_page(mut tx: store.Tx, t: Tables, caller: runner.Caller, take offse
     let Some(raw) = store.fetch(tx, t.checkpoint_parts, (head.tick, index)) ?=> |_| Store else {
         return Error(Store)
     }
-    let end = order.min(start + SAVED_PAGE_BYTES, list.len(raw))
+    let codec: std.codec.Codec[Result[SavedPage, Error]] = std.codec.of()
+    let overhead = std.codec.encoded_len(codec, Ok(SavedPage(bytes_in: list.new(), end: false))) ?=>
+        |_| Store
+    let page_bytes = runner.returned_room(runner.REPLY_CEILING) - overhead
+    let end = order.min(start + page_bytes, list.len(raw))
     Ok(SavedPage(bytes_in: clone(list.slice(raw, start, end)), end: offset + end - start ==
         head.size))
 }
@@ -402,7 +401,7 @@ pub fn register(mut r: runner.Registry[session.Access, Tables]) -> Result[(),
         runner.DEFAULT_STEPS)?
     runner.transact_unrecovered(mut r, code.describe(boot), 16777216u64, runner.DEFAULT_STEPS)?
     runner.transact_unrecovered(mut r, code.describe(seat), 1048576u64, runner.DEFAULT_STEPS)?
-    runner.with_reply_max(mut r, SAVED_PAGE_REPLY_MAX, scoped fn(mut page: runner.Registry[
+    runner.with_reply_max(mut r, runner.REPLY_CEILING, scoped fn(mut page: runner.Registry[
         session.Access, Tables]) -> Result[(), runner.RegisterError] {
         runner.transact_unrecovered(mut page, code.describe(saved_page), 8388608u64,
             runner.DEFAULT_STEPS)

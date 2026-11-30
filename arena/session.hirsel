@@ -43,9 +43,9 @@ pub fn bind(access: Access, token: Bytes) -> Result[runner.BoundCaller, runner.B
     let budget = runner.client.client_cost(credential)
     let mut lobby_client = runner.client.client_at(access.tasks, budget, access.net, access.clock,
         access.random, keys, std.wsock.defaults(std.http_origin.native_origin()), loopback(8080u16),
-        b"localhost", take credential, None, 5000u64) ?=> |why| {
-        if let Underfunded(shortage) = why { report_underfunded(access, "arena bind", shortage) }
-        Unavailable
+        b"localhost", take credential, None, 5000u64) ?=> |why| match why {
+        Underfunded(shortage) => Underfunded(shortage),
+        _ => Unavailable,
     }
     let allowed = runner.client.call(mut lobby_client, runner.client.unrecovered_entry(
         code.describe(directory.arenas.admitted)), access.setup.id, 5000u32)
@@ -66,6 +66,7 @@ pub fn bind(access: Access, token: Bytes) -> Result[runner.BoundCaller, runner.B
                 player.caller.subject)), expires_at_ms: None))
         },
         Ok(runner.client.Replied(answer: Returned(Error(_)), ..)) => Error(Rejected),
+        Error(Underfunded(shortage)) => Error(Underfunded(shortage)),
         _ => Error(Unavailable),
     }
 }
