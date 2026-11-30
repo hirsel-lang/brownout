@@ -4,16 +4,22 @@ pub type Access: send {
     clock: Clock,
     random: Random,
     net: Net,
-    workshop_at: Addr
+    workshop_at: Addr,
+    commands: Sender[CommandRequest],
 }
 
 fn loopback(port: u16) -> Addr {
     Addr(ip: V4(0x7f000001u32), port)
 }
 
+pub fn copy_access(access: Access) -> Access {
+    Access(setup: clone(access.setup), owner_key: clone(access.owner_key), clock: access.clock,
+        random: access.random, net: access.net, workshop_at: access.workshop_at,
+        commands: channel.sender(access.commands))
+}
+
 pub fn mint(access: Access, _t: main.Tables, _arg: ()) -> Result[Access, Capacity] {
-    Ok(Access(setup: clone(access.setup), owner_key: clone(access.owner_key), clock: access.clock,
-        random: access.random, net: access.net, workshop_at: access.workshop_at))
+    Ok(copy_access(access))
 }
 
 pub fn bind(access: Access, token: Bytes) -> Result[runner.BoundCaller, runner.BindRefusal] waits {
@@ -73,7 +79,8 @@ pub type Driver: send {
     status: Latest[runner.Status],
     access: Access,
     tasks: Tasks,
-    config: checkpoint.Config
+    config: checkpoint.Config,
+    commands: Receiver[CommandRequest],
 }
 
 pub type SpawnRequest: codec + send {
@@ -103,19 +110,30 @@ fn admit_spawn(a: Access, player: runner.Caller, request: SpawnRequest) ->
             None => return Error(NoDesign),
         },
     }
-    let entry = runner.client.unrecovered_entry(code.describe(main.spawn_input))
-    let mut keys: List[Bytes] = list.new()
-    list.push(mut keys, runner.client.entry_key(entry))
-    let mut client = runner.client.client_at(a.net, a.clock, a.random, keys, std.wsock.defaults(),
-        loopback(directory.arenas.arena_port(a.setup.id)), b"localhost", Some(clone(a.owner_key)),
-        None, 500u64) ?=> |_| Closed
-    let reply = runner.client.call(mut client, entry, main.SpawnInput(player: clone(player),
-        arena_id: request.arena_id, selection: take selection), 500u32)
-    runner.client.close(take client)
-    match take reply {
-        Ok(runner.client.Replied(answer: Returned(answer), ..)) => answer,
-        _ => Error(Closed),
+    enqueue(a, player, request.arena_id, Spawn(take selection))
+}
+
+pub type CommandRequest: send {
+    owner: Bytes,
+    command: main.Command,
+    reply: Sender[Result[u32, main.Error]],
+}
+
+pub fn enqueue(a: Access, caller: runner.Caller, arena_id: u64, take command: main.Command) ->
+    Result[u32, main.Error] waits {
+    if caller.issuer != main.ADMIN && caller.issuer != directory.arenas.PLAYER {
+        return Error(Forbidden)
     }
+    if arena_id != a.setup.id { return Error(WrongArena) }
+    if let Drive(Floor(n)) = view command {
+        if caller.issuer != main.ADMIN { return Error(Forbidden) }
+        if (int.widen(n) : u64) > a.setup.floor { return Error(Invalid) }
+    }
+    let (reply, answer): (Sender[Result[u32, main.Error]], Receiver[Result[u32, main.Error]]) =
+        channel.new(1u64)
+    channel.try_send(a.commands, CommandRequest(owner: clone(caller.subject),
+        command: take command, reply: take reply)) ?=> |_| Busy
+    channel.receive(answer) ?=> |_| Closed
 }
 
 pub fn deployed(a: Access, player: runner.Caller, take _arg: ()) ->
@@ -193,23 +211,63 @@ fn execute_work(take worker: EcuWorker) waits {
     }
 }
 
-fn prepare_tick(mut client: runner.client.Client, work: Sender[EcuWork], tick: u64,
-    due: u64) -> Result[main.Advance, ()] waits {
-    let mut request = main.Prepare(tick, slot: 0u64, inputs: None)
+fn load_checkpoint(mut client: runner.client.Client) -> Result[checkpoint.Image, ()] waits {
+    let entry = runner.client.unrecovered_entry(code.describe(main.saved_page))
+    let mut raw: Bytes = list.new()
     loop {
-        let planned = runner.client.call(mut client, runner.client.unrecovered_entry(code.describe(
-            main.prepare)), request, 5000u32)
-        let Ok(runner.client.Replied(answer: Returned(Ok(take frame)), ..)) = take planned else {
-            return Error(())
-        }
-        for planned_ecu in frame.ecus {
-            let _ = channel.try_send(work, EcuWork(tick, due, input: clone(planned_ecu)))
-        }
-        let Some(slot) = frame.next else {
-            return Ok(main.Advance(tick, inputs: frame.inputs))
-        }
-        request = main.Prepare(tick, slot, inputs: Some(frame.inputs))
+        let read = runner.client.call(mut client, entry, list.len(raw), 5000u32) ?=> |_| ()
+        let runner.client.Replied(answer: Returned(Ok(take page)), ..) = take read else { return Error(()) }
+        list.append(mut raw, page.bytes_in)
+        if page.end { return Ok(checkpoint.decode(raw) ?=> |_| ()) }
     }
+}
+
+type TickInput: send {
+    ordered: List[main.Ordered],
+    replies: List[(u32, Sender[Result[u32, main.Error]])],
+}
+
+fn collect_inputs(mut client: runner.client.Client, commands: Receiver[CommandRequest]) ->
+    TickInput waits {
+    let entry = runner.client.unrecovered_entry(code.describe(main.seat))
+    let mut frame = TickInput(ordered: list.new(), replies: list.new())
+    for _ in 0u64 .. main.INPUT_LIMIT {
+        let Ok(take request) = channel.try_receive(commands) else { break }
+        let CommandRequest(owner: take owner, command: take command, reply: take reply) =
+            take request
+        let seated = runner.client.call(mut client, entry, clone(owner), 5000u32)
+        match take seated {
+            Ok(runner.client.Replied(answer: Returned(Ok(pilot)), ..)) => {
+                list.push(mut frame.ordered, main.Ordered(pilot, owner: take owner,
+                    command: take command))
+                list.push(mut frame.replies, (pilot, take reply))
+            },
+            Ok(runner.client.Replied(answer: Returned(Error(e)), ..)) => {
+                let _ = channel.try_send(reply, Error(e))
+            },
+            _ => { let _ = channel.try_send(reply, Error(Store)) },
+        }
+    }
+    take frame
+}
+
+fn persist_checkpoint(mut client: runner.client.Client, w: arena.World) -> Result[(), ()] waits {
+    let mut saved = main.save(w)
+    let stage = runner.client.unrecovered_entry(code.describe(main.stage_checkpoint))
+    for index in 0u64 .. saved.head.parts - 1u64 {
+        let part = main.CheckpointPart(tick: saved.head.tick, index,
+            bytes_in: main.part_bytes(saved.image, index))
+        let reply = runner.client.call(mut client, stage, take part, 5000u32) ?=> |_| ()
+        let Returned(Ok(())) = view reply.answer else { return Error(()) }
+    }
+    if saved.head.parts > 1 {
+        let tail = main.part_bytes(saved.image, saved.head.parts - 1u64)
+        saved.image = take tail
+    }
+    let done = runner.client.call(mut client, runner.client.unrecovered_entry(
+        code.describe(main.persist)), take saved, 5000u32) ?=> |_| ()
+    let Returned(Ok(())) = view done.answer else { return Error(()) }
+    Ok(())
 }
 
 pub fn drive(take job: Driver) -> bool waits {
@@ -233,20 +291,17 @@ pub fn drive(take job: Driver) -> bool waits {
     let mut client = take conn
     let started = runner.client.call(mut client, runner.client.unrecovered_entry(code.describe(
         main.boot)), clone(job.config), 5000u32)
-    let Ok(runner.client.Replied(answer: Returned(Ok(last)), ..)) = started else {
+    let Ok(runner.client.Replied(answer: Returned(Ok(())), ..)) = started else {
         return false
     }
-    let mut tick = last
-    let entry = runner.client.query_as_entry(code.describe(snapshot_rows), snapshot_slots())
-    let Ok(sub) = runner.client.subscribe(mut client, entry, (), 5000u64) else {
-        return false
-    }
+    let Ok(take saved) = load_checkpoint(mut client) else { return false }
+    let mut world = checkpoint.resume(job.config, saved)
     let Ok(take member) = (runner.room_client.join(take dial) : Result[runner.room_client.Room[
         SnapshotPage], runner.room_client.RoomError]) else {
         return false
     }
     let mut room = take member
-    let mut incoming: List[runner.room_client.RoomIn[SnapshotPage]] = list.new()
+    let mut incoming: List[runner.room_client.RoomIn[Bytes, SnapshotPage]] = list.new()
     while runner.room_client.member(room).you == None {
         if let Ok(true) = runner.room_client.next(mut room, mut incoming) {} else {
             return false
@@ -255,7 +310,7 @@ pub fn drive(take job: Driver) -> bool waits {
     }
     let (work, queue): (Sender[EcuWork], Receiver[EcuWork]) = channel.new(18u64)
     let (answer, replies): (Sender[EcuAnswer], Receiver[EcuAnswer]) = channel.new(18u64)
-    let _worker = task.spawn(job.tasks, bytes 4194304u64, EcuWorker(access: clone(a),
+    let _worker = task.spawn(job.tasks, bytes 4194304u64, EcuWorker(access: copy_access(a),
         work: take queue, answers: take answer), execute_work)
     let mut samples: List[u32] = list.new()
     let mut events: List[arena.Event] = list.new()
@@ -264,7 +319,12 @@ pub fn drive(take job: Driver) -> bool waits {
     loop {
         due += main.TICK_NS
         let preparing = host.mono_ns(a.clock)
-        let Ok(take request) = prepare_tick(mut client, work, tick + 1u64, due) else { return false }
+        let frame = collect_inputs(mut client, job.commands)
+        let changed = main.prepare(mut world, frame.ordered)
+        let tick = world.tick
+        for take planned in main.ecu_inputs(world) {
+            let _ = channel.try_send(work, EcuWork(tick, due, input: take planned))
+        }
         let now = host.mono_ns(a.clock)
         if now < due {
             std.clock.sleep_ns(a.clock, due - now)
@@ -272,26 +332,19 @@ pub fn drive(take job: Driver) -> bool waits {
             due = now
         }
         let advancing = host.mono_ns(a.clock)
-        let mut ecus: List[main.EcuResult] = list.new()
-        while let Ok(EcuAnswer(tick: answered, result: take applied)) = channel.try_receive(replies) {
-            if answered == request.tick {
-                list.push(mut ecus, take applied)
-            }
+        let mut ecus: Map[u64, workshop.Actuation] = map.new()
+        while let Ok(EcuAnswer(tick: answered, result: main.EcuResult(slot, result: take applied))) =
+            channel.try_receive(replies) {
+            if answered == tick { map.insert(mut ecus, slot, take applied) }
         }
-        if list.len(ecus) != 0 {
-            let written = runner.client.call(mut client, runner.client.unrecovered_entry(
-                code.describe(main.stage)), main.Stage(tick: request.tick, ecus: take ecus), 5000u32)
-            if let Ok(runner.client.Replied(answer: Returned(Ok(())), ..)) = written {} else {
-                return false
-            }
+        main.finish(mut world, ecus)
+        if main.checkpoint_due(world, changed) {
+            if let Error(_) = persist_checkpoint(mut client, world) { return false }
         }
-        let done = runner.client.call(mut client, runner.client.unrecovered_entry(code.describe(
-            main.advance)), take request, 5000u32)
-        let Ok(runner.client.Replied(answer: Returned(Ok(take next)), version)) = take done else {
-            return false
+        for (pilot, reply) in frame.replies {
+            let _ = channel.try_send(reply, Ok(pilot))
         }
-        tick = next.tick
-        list.append(mut events, next.events)
+        list.append(mut events, world.events)
         let micros: u32 = int.narrow(order.min((now - preparing + host.mono_ns(a.clock) - advancing)
             / 1000u64, 0xffffffffu64))
         if list.len(samples) < 600u64 { list.push(mut samples, micros) } else { samples[sample_at] = micros }
@@ -299,13 +352,9 @@ pub fn drive(take job: Driver) -> bool waits {
         if !snapshot_tick(tick) {
             continue
         }
-        let Ok(take assembled) = published_snapshot(mut client, sub, version, tick) else {
-            return false
-        }
-        let mut packet = take assembled
-        packet.latency = measure(samples)
-        packet.events = replace(mut events, list.new())
-        if let Error(_) = send_snapshot(mut room, take packet) {
+        let packet = image(world, job.config.revision, measure(samples),
+            replace(mut events, list.new()))
+        if let Error(_) = send_snapshot(mut room, packet) {
             return false
         }
         if let Ok(true) = runner.room_client.try_next(mut room, mut incoming) {} else {
@@ -325,12 +374,14 @@ fn measure(samples: List[u32]) -> Latency {
 pub fn grants(access: Access, bytes_in: u64) -> runner.Grants[Access, main.Tables, Access] {
     let mut entries = runner.triggers.empty_entries()
     result.unwrap(runner.triggers.allow(mut entries, result.unwrap(runner.triggers.granted(
+        code.describe(main.input)))))
+    result.unwrap(runner.triggers.allow(mut entries, result.unwrap(runner.triggers.granted(
         code.describe(spawn)))))
     result.unwrap(runner.triggers.allow(mut entries, result.unwrap(runner.triggers.granted(
         code.describe(deployed)))))
     let call: runner.CallMint[Access, main.Tables, Access] = runner.CallMint(
-        mint: runner.Mint(seed: clone(access), mint: mint,
+        mint: runner.Mint(seed: copy_access(access), mint: mint,
         mint_bytes: bytes_in, mint_steps: runner.DEFAULT_STEPS), entries: take entries)
     runner.Grants(attempt: None, call: Some(take call), claim: None, bind: Some(runner.Mint(
-        seed: clone(access), mint: mint, mint_bytes: bytes_in, mint_steps: runner.DEFAULT_STEPS)))
+        seed: copy_access(access), mint: mint, mint_bytes: bytes_in, mint_steps: runner.DEFAULT_STEPS)))
 }

@@ -12,24 +12,6 @@ fn fill_debris(mut world: arena.World) {
     }
 }
 
-fn seed_debris(mut tx: store.Tx, t: main.Tables, _caller: runner.Caller, take _arg: ()) -> Result[
-    (), main.Error] {
-    let saved = option.unwrap(store.fetch(tx, t.state, 0u8) ?=> |_| Store)
-    let config = option.unwrap(store.fetch(tx, t.config, 0u8) ?=> |_| Store)
-    let mut world = checkpoint.resume(config, saved)
-    fill_debris(mut world)
-    store.put(mut tx, t.state, 0u8, checkpoint.image(world)) ?=> |_| Store
-    session.write_snapshot(mut tx, t, world, config.revision) ?=> |_| Store
-    Ok(())
-}
-
-fn snapshot_test_place(mut r: runner.Registry[session.Access, main.Tables]) -> Result[(),
-    runner.RegisterError] {
-    main.register(mut r)?
-    runner.transact_unrecovered(mut r, code.describe(seed_debris), 16777216u64,
-        runner.DEFAULT_STEPS)
-}
-
 fn scenario_bind(access: session.Access, token: Bytes) -> Result[runner.BoundCaller,
     runner.BindRefusal] waits {
     if token == b"scenario player" {
@@ -39,21 +21,37 @@ fn scenario_bind(access: session.Access, token: Bytes) -> Result[runner.BoundCal
     session.bind(access, token)
 }
 
-fn snapshot_fixture(scratch: Dir, access: session.Access, tasks: Tasks) -> runner.PlaceConfig[
+fn room_fixture(scratch: Dir, access: session.Access, tasks: Tasks) -> runner.PlaceConfig[
     session.Access, main.Tables, session.Access] {
     let mut wire = runner.wire_defaults(1048576u64)
     wire.n_pool = 67108864u64
-    wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 2u64, 1u64, 1u32, 0u64))
+    wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 4u64, 1u64, 1u32, 0u64))
     wire.n_granted = 4194304u64
     let grants = session.grants(access, 65536u64)
-    runner.PlaceConfig(backing: Temp(scratch), sizes: store.default_settings(), selection: Current(
-        0u64), place: code.describe(snapshot_test_place), n_place: main.PLACE_BYTES,
+    runner.PlaceConfig(backing: runner.temp_backing(scratch), sizes: store.default_settings(),
+        selection: Current(0u64), place: code.describe(main.register), n_place: main.PLACE_BYTES,
         on_migrate: None, schema: code.describe(main.schema), session: take wire,
-        max_sessions: 2u64, proxies: list.new(), publisher_bytes: Some(33554432u64), listen: Tcp(
+        max_sessions: 4u64, proxies: list.new(), publisher_bytes: Some(8388608u64), listen: Tcp(
         Addr(ip: V4(0x7f000001u32), port: 0u16)), net: access.net, tasks, clock: access.clock,
         random: access.random, stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64), wire: Some(
         runner.wire(code.describe(scenario_bind), 1048576u64, runner.DEFAULT_STEPS)), grants: Some(
         take grants), triggers: None, idle: None)
+}
+
+fn start_room_fixture(scratch: Dir, access: session.Access, tasks: Tasks) ->
+    runner.fixture.Fixture waits {
+    match runner.fixture.start(room_fixture(scratch, access, tasks), 5000u64) {
+        Ok(take fixture) => take fixture,
+        Error(Start(problem)) => fail(runner.start_text(problem)),
+        Error(Deadline(_)) => fail("Room fixture did not become ready"),
+        Error(Full(cap)) => {
+            let mut why = string.from("Room fixture bytes requested ")
+            string.push_u64(mut why, cap.requested)
+            string.push(mut why, ", available ")
+            string.push_u64(mut why, cap.available)
+            fail(take why)
+        },
+    }
 }
 
 fn snapshot_bytes(snapshot: session.Snapshot) -> Bytes {
@@ -63,17 +61,19 @@ fn snapshot_bytes(snapshot: session.Snapshot) -> Bytes {
     take bytes_out
 }
 
-fn world_snapshot(world: arena.World, revision: Bytes) -> session.Snapshot {
+fn world_snapshot(world: arena.World, revision: Bytes, latency: session.Latency) ->
+    session.Snapshot {
     let mut bots: List[session.Pose] = list.new()
     let mut debris: List[session.Fragment] = list.new()
     for i in 0u64 .. list.len(world.bots) {
         if world.bots[i].live {
             let bot = view world.bots[i]
-            list.push(mut bots, session.Pose(slot: int.narrow(i), serial: bot.serial, pilot: bot.client,
-                design: bot.design, mask: bot.mask, x: arena.q16(bot.p.x, 100.0), y: arena.q16(
-                bot.p.y, 100.0), z: arena.q16(bot.p.z, 100.0), qw: arena.q16(bot.q.w, 32000.0),
-                qx: arena.q16(bot.q.x, 32000.0), qy: arena.q16(bot.q.y, 32000.0), qz: arena.q16(
-                bot.q.z, 32000.0), score: bot.score, ecu: session.ecu(world, bot), custom: None))
+            list.push(mut bots, session.Pose(slot: int.narrow(i), serial: bot.serial,
+                pilot: bot.client, design: bot.design, mask: bot.mask, x: arena.q16(bot.p.x, 100.0),
+                y: arena.q16(bot.p.y, 100.0), z: arena.q16(bot.p.z, 100.0), qw: arena.q16(bot.q.w,
+                32000.0), qx: arena.q16(bot.q.x, 32000.0), qy: arena.q16(bot.q.y, 32000.0),
+                qz: arena.q16(bot.q.z, 32000.0), score: bot.score, ecu: session.ecu(world, bot),
+                custom: None))
         }
     }
     for i in 0u64 .. list.len(world.debris) {
@@ -86,91 +86,186 @@ fn world_snapshot(world: arena.World, revision: Bytes) -> session.Snapshot {
     }
     session.Snapshot(tick: world.tick, revision: clone(revision), moat: world.moat_r,
         bots: take bots, debris: take debris, telemetry: session.Telemetry(phases: [
-        arena.hazard_phase(world, 0u64), arena.hazard_phase(world, 1u64),
-        arena.hazard_phase(world, 2u64), arena.hazard_phase(world, 3u64)],
-        parts: arena.part_count(world), faults: world.faults, hottest: world.hottest), latency: session.Latency(p50: 0u32, p99: 0u32, max: 0u32), events: list.new())
+        arena.hazard_phase(world, 0u64), arena.hazard_phase(world, 1u64), arena.hazard_phase(world,
+        2u64), arena.hazard_phase(world, 3u64)], parts: arena.part_count(world),
+        faults: world.faults, hottest: world.hottest), latency, events: list.new())
 }
 
-fn assert_snapshot(mut client: runner.client.Client, sub: runner.client.Subscription[session.Frame],
-    version: u64, world: arena.World, revision: Bytes) -> u64 waits {
-    let Ok(take observed) = session.published_snapshot(mut client, sub, version, world.tick) else {
-        let mut why = string.from("snapshot subscription did not assemble tick ")
-        string.push_u64(mut why, world.tick)
-        fail(take why)
+type RoomEvent = runner.room_client.RoomIn[Bytes, session.SnapshotPage]
+
+type Assembly {
+    life: Option[runner.room_client.Incarnation],
+    owner: Option[u32],
+    image: Option[session.Snapshot],
+}
+
+fn empty_image() -> Assembly {
+    Assembly(life: None, owner: None, image: None)
+}
+
+fn receive_page(mut a: Assembly, event: RoomEvent) -> Option[session.Snapshot] {
+    match event {
+        Gap(_) => {
+            a.image = None
+            a.owner = None
+        },
+        Lost => {
+            a.image = None
+        },
+        Part(life, _, kind, _) => {
+            if a.life != Some(life) || !matches_delta(kind) {
+                a.image = None
+                a.owner = None
+            }
+            a.life = Some(life)
+        },
+        Message(from, false, page) => {
+            if let Some(head) = view page.head {
+                a.owner = Some(from)
+                a.image = Some(session.Snapshot(tick: page.tick, revision: clone(head.revision),
+                    moat: head.moat, bots: list.new(), debris: clone(head.debris), telemetry: clone(
+                    head.telemetry), latency: head.latency, events: clone(head.events)))
+            }
+            let Some(take prior) = replace(mut a.image, None) else {
+                return None
+            }
+            let mut image = take prior
+            if a.owner != Some(from) || image.tick != page.tick || list.len(image.bots) !=
+                (int.widen(page.offset) : u64) {
+                return None
+            }
+            for bot in page.bots {
+                list.push(mut image.bots, clone(bot))
+            }
+            if page.end {
+                return Some(take image)
+            }
+            a.image = Some(take image)
+        },
+        _ => (),
     }
-    let bytes_out = snapshot_bytes(observed)
-    if bytes_out != snapshot_bytes(world_snapshot(world, revision)) {
-        let mut why = string.from("subscription rows differ from world at tick ")
-        string.push_u64(mut why, world.tick)
-        fail(take why)
+    None
+}
+
+fn matches_delta(kind: runner.PartKind) -> bool {
+    if let Delta(_) = kind {
+        true
+    } else {
+        false
     }
-    list.len(bytes_out)
+}
+
+fn join_room(access: session.Access, tasks: Tasks, address: Addr, token: Bytes) ->
+    runner.room_client.Room[session.SnapshotPage] waits {
+    let keys = result.unwrap(runner.client.entry_keys(code.describe(main.register)))
+    let joined: Result[runner.room_client.Room[session.SnapshotPage],
+        runner.room_client.RoomError] = runner.room_client.join(runner.room_client.Dial(tasks,
+        net: access.net, address, clock: access.clock, random: access.random, keys: take keys,
+        token: Some(clone(token)), socket: std.wsock.defaults(), entry: 0u32, arg: list.new(),
+        within_ms: 5000u64, idle_ms: 30000u64))
+    let mut room = result.unwrap(take joined)
+    let mut incoming: List[RoomEvent] = list.new()
+    while runner.room_client.member(room).roster.revision == None {
+        if !result.unwrap(runner.room_client.next(mut room, mut incoming)) {
+            fail("fixture Room ended before admission")
+        }
+        list.clear(mut incoming)
+    }
+    take room
+}
+
+fn next_image(mut watcher: runner.room_client.Room[session.SnapshotPage], mut a: Assembly) ->
+    session.Snapshot waits {
+    let mut incoming: List[RoomEvent] = list.new()
+    loop {
+        if !result.unwrap(runner.room_client.next(mut watcher, mut incoming)) {
+            fail("watcher's Room ended before the next complete image")
+        }
+        for event in incoming {
+            if let Some(take image) = receive_page(mut a, event) {
+                return take image
+            }
+        }
+        list.clear(mut incoming)
+    }
 }
 
 @test
-fn seeded_snapshot_subscription(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks, net: Net) ->
-    Result[(), ()] waits {
+fn seeded_room_image(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks, net: Net) -> Result[(),
+    ()] waits {
     let (take simulation, _) = std.sim.world.new(7004u64, 0u64, 0u64)
     let mut sim = take simulation
     let seed = std.sim.world.choose(mut sim, 1000000u64)
     let catalog = result.unwrap(roster.load(bots))
     let config = checkpoint.Config(id: 1u64, seed, revision: checkpoint.revision(catalog),
-        floor: 128u64, hazards: true, roster: take catalog)
+        floor: 200u64, hazards: true, roster: take catalog)
     let mut oracle = checkpoint.initial(config)
     fill_debris(mut oracle)
-    let random = provide.random(7004u64)
-    let owner_key = b"test tick owner"
+    let (commands, _pending): (Sender[session.CommandRequest], Receiver[session.CommandRequest]) =
+        channel.new(main.INPUT_LIMIT)
     let access = session.Access(setup: directory.arenas.Setup(id: config.id, seed,
-        floor: config.floor, hazards: config.hazards), owner_key: clone(owner_key), clock, random,
-        net, workshop_at: workshop.address())
-    let fixture = result.unwrap(runner.fixture.start(snapshot_fixture(scratch, access, tasks),
-        5000u64))
-    let keys = result.unwrap(runner.client.entry_keys(code.describe(snapshot_test_place)))
+        floor: config.floor, hazards: config.hazards), owner_key: b"test tick owner", clock,
+        random: provide.random(7004u64), net, workshop_at: workshop.address(),
+        commands: take commands)
+    let fixture = start_room_fixture(scratch, access, tasks)
     let address = option.unwrap(runner.fixture.status(fixture).addr)
-    let mut client = result.unwrap(runner.client.client_at(net, clock, random, keys,
-        std.wsock.defaults(), address, b"localhost", Some(take owner_key), None, 5000u64))
-    let booted = result.unwrap(runner.client.call(mut client, runner.client.unrecovered_entry(
-        code.describe(main.boot)), clone(config), 5000u32))
-    if let Returned(Ok(0u64)) = booted.answer {} else {
-        fail("arena did not boot for the subscription")
+    let mut owner = join_room(access, tasks, address, access.owner_key)
+    let mut watcher = join_room(access, tasks, address, b"scenario player")
+    let mut a = empty_image()
+    let latency = session.Latency(p50: 1u32, p99: 2u32, max: 3u32)
+    let initial = session.image(oracle, config.revision, latency, list.new())
+    if list.len(snapshot_bytes(initial)) <= 8192u64 {
+        fail("fixture image fits in Room state")
     }
-    let seeded = result.unwrap(runner.client.call(mut client, runner.client.unrecovered_entry(
-        code.describe(seed_debris)), (), 5000u32))
-    if let Returned(Ok(())) = seeded.answer {} else {
-        fail("arena did not seed debris")
+    result.unwrap(session.send_snapshot(mut owner, initial))
+    let seen = next_image(mut watcher, mut a)
+    if snapshot_bytes(seen) != snapshot_bytes(world_snapshot(oracle, config.revision, latency)) {
+        fail("late watcher did not converge to the owner's image")
     }
-    let sub = result.unwrap(runner.client.subscribe(mut client, runner.client.query_as_entry(
-        code.describe(session.snapshot_rows), session.snapshot_slots()), (), 5000u64))
-    let _ = assert_snapshot(mut client, sub, seeded.version, oracle, config.revision)
-    let mut large = false
-    for tick in 1u64 .. 13u64 {
-        main.step(mut oracle, list.new())
-        let reply = result.unwrap(runner.client.call(mut client, runner.client.unrecovered_entry(
-            code.describe(main.advance)), main.Advance(tick, inputs: 0u64),
-            5000u32))
-        if let Returned(Ok(at)) = reply.answer {
-            if at.tick != tick {
-                fail("advance acknowledged a different tick")
-            }
-        } else {
-            fail("arena did not advance")
-        }
-        if session.snapshot_tick(tick) {
-            let size = assert_snapshot(mut client, sub, reply.version, oracle, config.revision)
-            large = large || size > 8192u64
+    // Use smaller legal packets to exercise loss with an unchanged world size.
+    arena.step(mut oracle)
+    let dropped = session.image(oracle, config.revision, latency, list.new())
+    let pages = result.unwrap(session.pages(dropped, 8192u64))
+    if list.len(pages) < 3u64 {
+        fail("fixture needs a middle page to drop")
+    }
+    for i in 0u64 .. list.len(pages) {
+        if i != 1u64 {
+            result.unwrap(runner.room_client.send(mut owner, ToRoom(clone(pages[i]))))
         }
     }
-    if !large {
-        fail("seeded run did not publish a snapshot larger than 8 KiB")
+    arena.step(mut oracle)
+    let after_drop = session.image(oracle, config.revision, latency, list.new())
+    result.unwrap(session.send_snapshot(mut owner, after_drop))
+    let resynced = next_image(mut watcher, mut a)
+    if snapshot_bytes(resynced) != snapshot_bytes(after_drop) {
+        fail("watcher accepted an image with a dropped middle page")
     }
-    runner.client.close(take client)
+    arena.step(mut oracle)
+    let interrupted = session.image(oracle, config.revision, latency, list.new())
+    let partial = result.unwrap(session.pages(interrupted, 8192u64))
+    let peer = option.unwrap(runner.room_client.member(owner).you)
+    let _ = receive_page(mut a, Message(peer, false, clone(partial[0])))
+    let _ = receive_page(mut a, Gap(1u32))
+    for i in 1u64 .. list.len(partial) {
+        if let Some(_) = receive_page(mut a, Message(peer, false, clone(partial[i]))) {
+            fail("watcher joined pages across a Room gap")
+        }
+    }
+    arena.step(mut oracle)
+    let after_gap = session.image(oracle, config.revision, latency, list.new())
+    result.unwrap(session.send_snapshot(mut owner, after_gap))
+    let resumed = next_image(mut watcher, mut a)
+    if snapshot_bytes(resumed) != snapshot_bytes(after_gap) {
+        fail("watcher did not converge after a Room gap")
+    }
     let _ = result.unwrap(runner.fixture.end(take fixture, 5000u64))
     Ok(())
 }
 
 @test
-fn workshop_down_spawn(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks, net: Net) ->
-    Result[(), ()] waits {
+fn workshop_down_spawn(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks, net: Net) -> Result[(),
+    ()] waits {
     let catalog = result.unwrap(roster.load(bots))
     let config = checkpoint.Config(id: 1u64, seed: 7010u64, revision: checkpoint.revision(catalog),
         floor: 0u64, hazards: false, roster: take catalog)
@@ -179,51 +274,39 @@ fn workshop_down_spawn(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks, net:
         port: 0u16), 1u16))
     let _ = take listener
     let random = provide.random(7010u64)
-    let owner_key = b"scenario tick"
+    let (commands, pending): (Sender[session.CommandRequest], Receiver[session.CommandRequest]) =
+        channel.new(main.INPUT_LIMIT)
     let access = session.Access(setup: directory.arenas.Setup(id: config.id, seed: config.seed,
-        floor: config.floor, hazards: config.hazards), owner_key: clone(owner_key), clock, random,
-        net, workshop_at)
-    let mut place = snapshot_fixture(scratch, access, tasks)
-    place.place = code.describe(main.register)
-    place.max_sessions = 4u64
-    place.session.n_relay = option.unwrap(runner.room_relay_bytes(place.session.room_policy,
-        4u64, 1u64, 1u32, 0u64))
+        floor: config.floor, hazards: config.hazards), owner_key: b"scenario tick", clock, random,
+        net, workshop_at, commands: take commands)
+    let mut place = room_fixture(scratch, access, tasks)
+    place.session.n_pool = 58720256u64
     let fixture = result.unwrap(runner.fixture.start(take place, 5000u64))
     let status = result.unwrap(runner.status_root())
     let ready = runner.fixture.status(fixture)
     let address = option.unwrap(ready.addr)
     latest.publish(status, arc.new(take ready))
     let driver = task.spawn(tasks, bytes 16777216u64, session.Driver(status: latest.handle(status),
-        access: clone(access), tasks, config: clone(config)), session.drive)
+        access: session.copy_access(access), tasks, config: clone(config), commands: take pending),
+        session.drive)
     let keys = result.unwrap(runner.client.entry_keys(code.describe(main.register)))
-    let mut owner = result.unwrap(runner.client.client_at(net, clock, random, keys,
-        std.wsock.defaults(), address, b"localhost", Some(take owner_key), None, 5000u64))
     let mut player = result.unwrap(runner.client.client_at(net, clock, random, keys,
         std.wsock.defaults(), address, b"localhost", Some(b"scenario player"), None, 5000u64))
-    let sub = result.unwrap(runner.client.subscribe(mut owner, runner.client.query_as_entry(
-        code.describe(session.snapshot_rows), session.snapshot_slots()), (), 5000u64))
-    let _ = result.unwrap(runner.client.seen_at(mut owner, sub, 1u64, 5000u64))
+    let mut watcher = join_room(access, tasks, address, b"scenario player")
+    let mut a = empty_image()
+    let before = next_image(mut watcher, mut a)
     let spawn = result.unwrap(runner.client.call(mut player, runner.client.granted_entry(
-        code.describe(session.spawn)), session.SpawnRequest(arena_id: config.id, premade: Some(0u16)), 5000u32))
-    let read = result.unwrap(runner.client.call(mut owner, runner.client.unrecovered_entry(
-        code.describe(main.boot)), take config, 5000u32))
-    let runner.client.Replied(answer: Returned(Ok(at)), version) = take read else {
-        fail("arena stopped answering after refused spawn")
-    }
-    let after = runner.client.seen_at(mut owner, sub, version + 6u64, 1000u64)
-    if let Ok(seen) = after {
-        if seen.value.tick <= at || list.len(seen.rows) != 0 {
-            fail("workshop-down spawn changed the arena or stopped the tick")
-        }
-    } else {
-        fail("the arena stopped publishing ticks after a workshop-down spawn")
-    }
+        code.describe(session.spawn)), session.SpawnRequest(arena_id: config.id, premade: Some(
+        0u16)), 5000u32))
     if let Returned(Error(Workshop)) = spawn.answer {} else {
         fail("the player did not receive a workshop refusal")
     }
+    let after = next_image(mut watcher, mut a)
+    if after.tick <= before.tick || list.len(after.bots) != 0 {
+        fail("workshop-down spawn changed the arena or stopped the tick")
+    }
     let _ = task.cancel_join(take driver)
     runner.client.close(take player)
-    runner.client.close(take owner)
     let _ = result.unwrap(runner.fixture.end(take fixture, 5000u64))
     Ok(())
 }

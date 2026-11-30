@@ -5,7 +5,7 @@ const arenaSdk = await sdk('/sdk/arena/entries.js');
 const LobbyRuntime = { ...(await sdk('/sdk/lobby/client/live.js')), ...(await sdk('/sdk/lobby/client/memory.js')) };
 const ArenaRuntime = { ...(await sdk('/sdk/arena/client/live.js')), ...(await sdk('/sdk/arena/client/memory.js')) };
 const { signals } = await sdk('/sdk/arena/client/signals.js');
-const { snapshotPages } = await sdk('/app.js');
+const { watchSnapshots } = await sdk('/app.js');
 
 function fail(message, detail) {
   throw new Error(detail === undefined ? message : `${message}\n${typeof detail === 'string' ? detail : JSON.stringify(detail, (_, v) => (typeof v === 'bigint' ? `${v}n` : v), 2)}`);
@@ -117,9 +117,7 @@ async function watchArena({ log, lobby, sessions, label, join, drive }) {
   ok(premades.join(',') === 'wedge,flipper,drum,bar,axe,plow', `${label}: unexpected premade roster`, premades);
   ok((layout.hazards.length > 0) === seat.arena.hazards, `${label}: hazard pits disagree with the lobby`, layout.hazards);
   const snaps = [];
-  arena.api.room.session.admission(undefined, {
-    onMessage: snapshotPages((m) => snaps.push({ at: performance.now(), m })),
-  });
+  watchSnapshots(arena.api.room.session.admission, (m) => snaps.push({ at: performance.now(), m }));
   const result = await drive({ arena, snaps, seat });
   return { seat, layout, snaps, ...result };
 }
@@ -132,14 +130,13 @@ async function checkPublic({ log, lobby, sessions }) {
       const pilot = settled(await arena.api.call.session.spawn({
         arena_id: seat.arena.id, premade: { tag: 'Some', value: 1 },
       }), 'public: spawn premade');
-      let start = null;
-      const t0 = performance.now();
-      while (performance.now() - t0 < 3000) {
-        const bot = snaps.at(-1)?.m.bots.find((b) => b.pilot === pilot);
-        if (bot && !start) start = bot;
+      const driveUntil = performance.now() + 3000;
+      while (performance.now() < driveUntil) {
         await input({ tag: 'Steer', values: [127, 25, false, false] });
         await sleep(100);
       }
+      const start = snaps.filter((s) => s.at < driveUntil)
+        .map((s) => s.m.bots.find((b) => b.pilot === pilot)).find(Boolean);
       await input({ tag: 'Auto', value: true });
       await sleep(1200);
       return { pilot, start };

@@ -1,9 +1,6 @@
 pub fn closure(assets: Dir) -> Result[compiler.ModuleClosure, std.file.Error] waits {
-    let template = std.file.read(assets, "ecu.c")?
-    let api = std.file.read(assets, "botapi.c")?
-    let mut dependencies: List[Bytes] = list.new()
-    list.push(mut dependencies, take api)
-    Ok(compiler.ModuleClosure(template: take template, dependencies: take dependencies,
+    let archive = std.file.read(assets, "ecu.closure")?
+    Ok(compiler.ModuleClosure(archive: take archive,
         path: "brain.hirsel", export: "github.com/hirsel-lang/brownout_ecu@1/entry/run",
         source_limit: game.lint.MAX_SOURCE))
 }

@@ -28,7 +28,12 @@ bin/lobby-place --hirsel-install
 bin/lobby-place
 ```
 
-Run the workshop in a native host that issues its designated `Loader("bots")` on the same host as the arena. The workshop's private loopback listener is used by the arena tick owner and the lobby's workshop tooling.
+Run the workshop on the same host as the arena. Its private loopback listener serves the arena tick owner and the lobby's workshop tooling. The workshop uses the installed Hirsel CLI as its designated compiler worker and loads bot modules into its `bots` pool.
+
+```sh
+bin/workshop-place --hirsel-install
+bin/workshop-place --hirsel-compiler-worker="$(command -v hirsel)"
+```
 
 With the lobby and workshop listening, install and start the public arena from another terminal.
 
@@ -47,7 +52,7 @@ cp arena.hcfg instances/arena-2/
 cp -RL bots instances/arena-2/
 ```
 
-Set the ID, seed, floor and hazard setting in the new `arena.hcfg` to the values returned by creation. Start the arena executable with that directory as its working directory. Each instance listens on port 8096 plus its ID and checks the bound player and assignment against the lobby on loopback. Its tick owner advances the 60 Hz world and subscribes to the arena's render rows. The arena commits those rows with the checkpoint every third tick. The tick owner broadcasts the assembled snapshot, tagged with the tick and design revision, through the ephemeral watch-only player Room. A restart resumes the last committed tick, PCG stream, bot memory and queued inputs. The premade design revision binds the roster and the linked brain code.
+Set the ID, seed, floor and hazard setting in the new `arena.hcfg` to the values returned by creation. Start the arena executable with that directory as its working directory. Each instance listens on port 8096 plus its ID and checks the bound player and assignment against the lobby on loopback. Its tick owner advances the world in memory at 60 Hz and sends a complete image through the watch-only Room every third tick. Each image carries the tick and design revision. A watcher that joins or misses pages takes the next complete image from one Room incarnation. Store checkpoints the world at 1 Hz and when roster, floor or results change. A restart resumes that checkpoint with its PCG stream and ECU memory. Up to one second of simulation and uncheckpointed driving inputs may be lost. The premade design revision binds the roster and the linked brain code.
 
 The lobby serves static files and Runner wire sessions. The page admits the player through the lobby's `arenas/lookup`, then opens a session on the arena's own port, reads its `session/layout` query and watches the `session/admission` Room for snapshots. Driving inputs go to `main/input`. Spawn requests go to `session/spawn`, which returns the pilot number carried in the bot's pose. The workshop selects the caller's published design when they request a custom spawn. The arena checkpoints that chassis, its ECU generation and its memory with the physics state. Respawn to drive a new publication. If the workshop cannot answer in time, it refuses the spawn and the arena keeps ticking. A custom ECU that misses its frame leaves its memory intact and idles for that step. The public MCP mount is pending.
 
@@ -83,10 +88,10 @@ bin/brownout --hirsel-compiler-worker="$(command -v hirsel)" check bots/wedge/bl
 The scenarios read the committed bot assets and use a fresh directory for their Stores.
 
 ```sh
-scratch=$(mktemp -d ./brownout-test.XXXXXX)
-hirsel test arena --exact local/arena@1/scenario/seeded_store_restart \
+scratch=$(mktemp -d)
+hirsel test arena --exact local/arena@1/scenario/resume_at_last_checkpoint \
   --dir bots --dir "$scratch" --grant Clock --grant Tasks --set tests.root_limit=268435456
-hirsel test arena --exact local/arena@1/scenario/seeded_snapshot_subscription \
+hirsel test arena --exact local/arena@1/scenario/seeded_room_image \
   --dir bots --dir "$scratch" --grant Clock --grant Tasks \
   --grant 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 0-65535' \
   --set tests.root_limit=268435456

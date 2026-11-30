@@ -325,7 +325,7 @@ pub fn main(data: Dir, assets: Dir, c: Compiler, bots: Loader, net: Net, clock: 
         session.n_granted = 8388608u64
         let mut sizes = store.default_settings()
         sizes.resident_limit = Some(100663296u64)
-        let cfg = runner.PlaceConfig(backing: Disk(data), sizes: take sizes,
+        let cfg = runner.PlaceConfig(backing: runner.disk_backing(data), sizes: take sizes,
             selection: take selection, place: code.describe(register), n_place: 4194304u64,
             on_migrate: None, schema: code.describe(entries.schema), session: take session,
             max_sessions: 16u64, proxies: list.new(), publisher_bytes: Some(16777216u64),

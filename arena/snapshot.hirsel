@@ -63,17 +63,6 @@ pub type Telemetry: codec + send {
     hottest: u16,
 }
 
-// The subscription's typed value: which tick and design revision the rows
-// belong to, and the moat radius at that tick.
-pub type Frame: codec + send {
-    tick: u64,
-    revision: Bytes,
-    moat: f64,
-    telemetry: Telemetry,
-}
-
-pub type SnapshotRow: codec + send = Bot(Pose) | Debris(Fragment)
-
 pub type Site: codec + send {
     kind: u8,
     x: f64,
@@ -134,35 +123,6 @@ pub fn layout(tx: store.Tx, t: main.Tables, take _arg: ()) -> Result[runner.Answ
 
 pub fn snapshot_tick(tick: u64) -> bool {
     tick % 3u64 == 0
-}
-
-fn snapshot_table(t: main.Tables) -> store.Table[u16, SnapshotRow] {
-    clone(t.snapshot)
-}
-
-pub fn snapshot_slots() -> runner.Slots[main.Tables] {
-    let mut slots: runner.Slots[main.Tables] = runner.slots()
-    result.unwrap(runner.slot(mut slots, "snapshot", code.describe(snapshot_table)))
-    take slots
-}
-
-fn no_frame() -> Frame {
-    Frame(tick: 0u64, revision: list.new(), moat: 0.0, telemetry: Telemetry(phases: [0u8, 0u8,
-        0u8, 0u8], parts: 0u64, faults: 0u64, hottest: arena.NOBODY))
-}
-
-pub fn snapshot_rows(tx: store.Tx, t: main.Tables, caller: runner.Caller, take _arg: ()) -> Result[
-    runner.Answer[Frame], Capacity] {
-    let mut cover = runner.covers()
-    if caller.issuer != main.TICK_OWNER {
-        return Ok(runner.Answer(value: no_frame(), covers: take cover))
-    }
-    let frame = match store.fetch(tx, t.frame, 0u8) {
-        Ok(Some(take f)) => take f,
-        _ => no_frame(),
-    }
-    result.unwrap(runner.cover(mut cover, "snapshot", t.snapshot, Unbounded, Unbounded))
-    Ok(runner.Answer(value: take frame, covers: take cover))
 }
 
 fn telemetry(w: arena.World) -> Telemetry {
@@ -227,67 +187,18 @@ fn fragment(slot: u64, d: arena.Debris) -> Fragment {
         y: arena.q16(d.p.y, 100.0), z: arena.q16(d.p.z, 100.0))
 }
 
-fn read_retired(tx: store.Tx, t: store.Table[u16, SnapshotRow], w: arena.World) -> Result[List[u16],
-    store.Error] {
-    let mut keys: List[u16] = list.new()
-    let mut rows = store.range(tx, t, Unbounded, Unbounded)?
-    while let Some((key, row)) = store.next_in(tx, mut rows)? {
-        let live = match row {
-            Bot(p) => w.bots[int.widen(p.slot)].live,
-            Debris(d) => w.debris[int.widen(d.slot)].live,
-        }
-        if !live {
-            list.push(mut keys, key)
-        }
-    }
-    Ok(take keys)
-}
-
-// Key order is bot slots, then debris slots. Runner's client assembles the row
-// image in that order, including deletions of retired slots.
-pub fn write_snapshot(mut tx: store.Tx, t: main.Tables, w: arena.World, revision: Bytes) -> Result[
-    (), store.Error] {
-    let retired = read_retired(tx, t.snapshot, w)?
-    for key in retired {
-        let _ = store.delete(mut tx, t.snapshot, key)?
-    }
-    store.put(mut tx, t.frame, 0u8, Frame(tick: w.tick, revision: clone(revision), moat: w.moat_r,
-        telemetry: telemetry(w)))?
-    for i in 0u64 .. list.len(w.bots) {
-        if w.bots[i].live {
-            store.put(mut tx, t.snapshot, int.narrow(i), Bot(pose(i, w, w.bots[i])))?
-        }
-    }
-    for i in 0u64 .. list.len(w.debris) {
-        if w.debris[i].live {
-            store.put(mut tx, t.snapshot, int.narrow(arena.MAX_BOTS + i), Debris(fragment(i,
-                w.debris[i])))?
-        }
-    }
-    Ok(())
-}
-
-pub fn published_snapshot(mut client: runner.client.Client, sub: runner.client.Subscription[Frame],
-    version: u64, tick: u64) -> Result[Snapshot, runner.client.CallError] waits {
-    let seen = runner.client.seen_at(mut client, sub, version, 5000u64)?
-    if seen.value.tick != tick {
-        return Error(Protocol("arena frame tick differs from advance"))
-    }
-    let codec: std.codec.Codec[SnapshotRow] = std.codec.of()
+pub fn image(w: arena.World, revision: Bytes, latency: Latency,
+    take events: List[arena.Event]) -> Snapshot {
     let mut bots: List[Pose] = list.new()
     let mut debris: List[Fragment] = list.new()
-    for row in seen.rows {
-        let Some(raw) = view row.value else {
-            return Error(Protocol("missing arena snapshot row"))
-        }
-        match std.codec.decode(codec, raw) ?=> Decode {
-            Bot(take p) => list.push(mut bots, take p),
-            Debris(take d) => list.push(mut debris, take d),
-        }
+    for i in 0u64 .. list.len(w.bots) {
+        if w.bots[i].live { list.push(mut bots, pose(i, w, w.bots[i])) }
     }
-    let runner.client.Seen(value: Frame(revision: take revision, moat: moat, telemetry: take data, ..), ..) = take seen
-    Ok(Snapshot(tick, revision: take revision, moat, bots: take bots, debris: take debris, telemetry: take data,
-        latency: Latency(p50: 0u32, p99: 0u32, max: 0u32), events: list.new()))
+    for i in 0u64 .. list.len(w.debris) {
+        if w.debris[i].live { list.push(mut debris, fragment(i, w.debris[i])) }
+    }
+    Snapshot(tick: w.tick, revision: clone(revision), moat: w.moat_r, bots: take bots,
+        debris: take debris, telemetry: telemetry(w), latency, events: take events)
 }
 
 pub type SnapshotHead: codec + send {
@@ -309,12 +220,11 @@ pub type SnapshotPage: codec + send {
 
 // Packetise by the codec's exact encoded length. A List prefix has fixed
 // width, so adding a pose adds just that pose's encoded length.
-pub fn send_snapshot(mut room: runner.room_client.Room[SnapshotPage], take snapshot: Snapshot)
-    -> Result[(), ()] waits {
+pub fn pages(snapshot: Snapshot, limit: u64) -> Result[List[SnapshotPage], ()] {
+    let mut output: List[SnapshotPage] = list.new()
     let mut head = Some(SnapshotHead(revision: clone(snapshot.revision), moat: snapshot.moat,
         debris: clone(snapshot.debris), telemetry: clone(snapshot.telemetry), latency: snapshot.latency,
         events: clone(snapshot.events)))
-    let limit: u64 = int.widen(runner.MESSAGE_MAX)
     let page_codec: std.codec.Codec[SnapshotPage] = std.codec.of()
     let pose_codec: std.codec.Codec[Pose] = std.codec.of()
     let mut offset = 0u64
@@ -336,7 +246,15 @@ pub fn send_snapshot(mut room: runner.room_client.Room[SnapshotPage], take snaps
             if let None = view page.head { return Error(()) }
         }
         let end = page.end
-        runner.room_client.send(mut room, ToRoom(take page)) ?=> |_| ()
-        if end { return Ok(()) }
+        list.push(mut output, take page)
+        if end { return Ok(take output) }
     }
+}
+
+pub fn send_snapshot(mut room: runner.room_client.Room[SnapshotPage], snapshot: Snapshot)
+    -> Result[(), ()] waits {
+    for take page in pages(snapshot, int.widen(runner.MESSAGE_MAX))? {
+        runner.room_client.send(mut room, ToRoom(take page)) ?=> |_| ()
+    }
+    Ok(())
 }

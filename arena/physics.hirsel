@@ -169,6 +169,7 @@ pub type World {
     brain_of: List[u8],
     bots: List[Bot],
     mems: List[brains.Mem],
+    ecu_owners: Map[u64, Bytes],
     debris: List[Debris],
     debris_at: u64,
     events: List[Event],
@@ -338,7 +339,7 @@ pub fn new(take designs: List[parts.Design], take brain_of: List[u8], seed: u64)
     World(
         tick: 0, rng: std.rand.new(seed, 0x62726f776e6f7574),
         designs: take designs, full: take full, brain_of: take brain_of,
-        bots: take bots, mems: take mems,
+        bots: take bots, mems: take mems, ecu_owners: map.new(),
         debris: take debris, debris_at: 0,
         events: list.with_capacity(256), retired: list.new(), hits: list.with_capacity(1024), near: list.with_capacity(1024),
         cell_start: take cell_start, cell_items: take cell_items,

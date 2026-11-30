@@ -32,65 +32,46 @@ fn reports(clock: Clock, bots: Dir, a: store.Caller, b: store.Caller, live: Map[
     let cfg = game.checkpoint.Config(id: 1u64, seed: 7003u64, revision: game.checkpoint.revision(
         roster), floor: 0u64, hazards: false, roster: clone(roster))
     let author = store.Caller(issuer: game.main.TICK_OWNER, subject: b"tick")
-    let made_args: (game.main.Tables, store.Caller, game.checkpoint.Config) = (clone(tables), clone(
-        author), take cfg)
-    let made = store.run(mut db, None, made_args, fn(mut tx: store.Tx, env: (game.main.Tables,
-        store.Caller, game.checkpoint.Config)) -> Result[u64, game.main.Error] {
-        game.main.boot(mut tx, env.0, env.1, clone(env.2))
-    })
-    let Ok(Committed(_)) = made else {
-        fail("arena boot failed")
-    }
-    let input_args: (game.main.Tables, store.Caller, store.Caller, game.parts.Design) =
-        (clone(tables), clone(author), clone(a), clone(roster.designs[0u64]))
-    let input = store.run(mut db, None, input_args, fn(mut tx: store.Tx, env: (game.main.Tables,
-        store.Caller, store.Caller, game.parts.Design)) -> Result[u32, game.main.Error] {
-        game.main.spawn_input(mut tx, env.0, env.1, game.main.SpawnInput(player: clone(env.2),
-            arena_id: 1u64, selection: Published(game.workshop.Fit(generation: 1u64,
-            design: clone(env.3)))))
-    })
-    let Ok(Committed(_)) = input else {
-        fail("player spawn failed")
-    }
-    for tick in 1u64 .. 3 {
-        let plan_args: (game.main.Tables, store.Caller, u64) = (clone(tables), clone(author), tick)
-        let planned = store.run(mut db, None, take plan_args,
-            fn(mut tx: store.Tx, env: (game.main.Tables, store.Caller, u64)) -> Result[
-                game.main.Prepared, game.main.Error] {
-            game.main.prepare(mut tx, env.0, env.1, game.main.Prepare(tick: env.2, slot: 0u64,
-                inputs: None))
+    let boot_args: (game.main.Tables, game.checkpoint.Config) = (clone(tables), clone(cfg))
+    let made = store.run(mut db, None, boot_args,
+        fn(mut tx: store.Tx, env: (game.main.Tables, game.checkpoint.Config)) ->
+            Result[(), game.main.Error] {
+            game.main.boot(mut tx, env.0, store.Caller(issuer: game.main.TICK_OWNER,
+                subject: b"tick"), clone(env.1))
         })
-        let Ok(Committed(store.Done(value: take frame, ..))) = take planned else {
-            fail("arena prepare failed")
-        }
-        let mut ecus: List[game.main.EcuResult] = list.new()
-        for ecu in frame.ecus {
+    let Ok(Committed(_)) = made else { fail("arena boot failed") }
+    let seat_args: (game.main.Tables, store.Caller, Bytes) = (clone(tables), clone(author), clone(a.subject))
+    let seat = store.run(mut db, None, seat_args,
+        fn(mut tx: store.Tx, env: (game.main.Tables, store.Caller, Bytes)) ->
+            Result[u32, game.main.Error] {
+            game.main.seat(mut tx, env.0, env.1, clone(env.2))
+        })
+    let Ok(Committed(store.Done(value: pilot, ..))) = seat else { fail("player seat failed") }
+    let mut world = game.checkpoint.initial(cfg)
+    let mut commands: List[game.main.Ordered] = list.new()
+    list.push(mut commands, game.main.Ordered(pilot, owner: clone(a.subject),
+        command: Spawn(Published(game.workshop.Fit(generation: 1u64, design: clone(roster.designs[0u64]))))))
+    for _ in 1u64 .. game.main.CHECKPOINT_TICKS + 1u64 {
+        let changed = game.main.prepare(mut world, commands)
+        list.clear(mut commands)
+        let mut answers: Map[u64, game.workshop.Actuation] = map.new()
+        for ecu in game.main.ecu_inputs(world) {
             let fit = option.unwrap(map.get(live, ecu.call.owner))
-            list.push(mut ecus, game.main.EcuResult(slot: ecu.slot, result: main.actuate(fit, ecu.call)))
+            map.insert(mut answers, ecu.slot, main.actuate(fit, ecu.call))
         }
-        let request = game.main.Advance(tick: frame.tick, inputs: frame.inputs)
-        let tick_args: (game.main.Tables, store.Caller, game.main.Advance, game.main.Stage) =
-            (clone(tables), clone(author), request, game.main.Stage(tick, ecus: take ecus))
-        let ticked = store.run(mut db, None, take tick_args,
-            fn(mut tx: store.Tx, env: (game.main.Tables, store.Caller, game.main.Advance,
-                game.main.Stage)) -> Result[game.main.Advanced, game.main.Error] {
-            game.main.stage(mut tx, env.0, env.1, clone(env.3))?
-            game.main.advance(mut tx, env.0, env.1, env.2)
-        })
-        let Ok(Committed(_)) = ticked else {
-            fail("arena advance failed")
+        game.main.finish(mut world, answers)
+        if game.main.checkpoint_due(world, changed) {
+            let save_args: (game.main.Tables, store.Caller, game.main.Save) =
+                (clone(tables), clone(author), game.main.save(world))
+            let saved = store.run(mut db, None, save_args,
+                fn(mut tx: store.Tx, env: (game.main.Tables, store.Caller, game.main.Save)) ->
+                    Result[(), game.main.Error] {
+                    game.main.persist(mut tx, env.0, env.1, clone(env.2))
+                })
+            let Ok(Committed(_)) = saved else { fail("arena checkpoint failed") }
         }
     }
-    let state_tables: game.main.Tables = clone(tables)
-    let read = store.run(mut db, None, take state_tables,
-        fn(mut tx: store.Tx, t: game.main.Tables) -> Result[Option[game.checkpoint.Image],
-            store.Error] {
-        store.fetch(tx, t.state, 0u8)
-    })
-    let Ok(Committed(store.Done(value: Some(saved), ..))) = read else {
-        fail("arena did not save the frame")
-    }
-    let bot = view saved.bodies[0].bot
+    let bot = view world.bots[option.unwrap(game.bot_of(world, pilot))]
     if !float.eq(bot.cmd.left, 0.5) || !float.eq(bot.cmd.right, -0.5) {
         fail("the published ECU did not drive the live arena bot")
     }
@@ -105,7 +86,7 @@ fn reports(clock: Clock, bots: Dir, a: store.Caller, b: store.Caller, live: Map[
             fail("report query failed")
         }
         match value {
-            Some(report) => if !owns || report.tick != 2 || report.standing.pilot == 0 {
+            Some(report) => if !owns || report.tick != game.main.CHECKPOINT_TICKS || report.standing.pilot == 0 {
                 fail("private report has the wrong player or tick")
             },
             None => if owns {

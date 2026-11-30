@@ -113,7 +113,7 @@ pub fn main(data: Dir, web: Dir, net: Net, clock: Clock, random: Random, tasks: 
             call: None, claim: None, bind: Some(runner.Mint(seed: (), mint: mint,
             mint_bytes: 4096u64, mint_steps: runner.DEFAULT_STEPS)))
         let cfg: runner.PlaceConfig[(), directory.arenas.Tables, ()] = runner.PlaceConfig(
-            backing: Disk(data), sizes: store.default_settings(),
+            backing: runner.disk_backing(data), sizes: store.default_settings(),
             selection: runner.launch_selection(args) ?=> Usage, place: code.describe(
             directory.arenas.register), n_place: 4194304u64, on_migrate: None,
             schema: code.describe(directory.arenas.schema), session: take session,

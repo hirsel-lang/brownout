@@ -1,21 +1,11 @@
 #!/bin/sh
-# Extract the two canonical package inputs from Hirsel's checked archive.
 set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 "${HIRSEL:-hirsel}" pack "$root/ecu" --output "$scratch/ecu.hpk" \
-    --package-store "$scratch/packages" > "$scratch/inventory"
-while read -r package version root_hash; do
-    case "$package" in
-        github.com/hirsel-lang/brownout_ecu@1) file=ecu.c ;;
-        github.com/hirsel-lang/brownout_botapi@1) file=botapi.c ;;
-        *) echo "Unexpected ECU dependency $package" >&2; exit 1 ;;
-    esac
-    hash=${root_hash#sha256:}
-    suffix=${hash#??}
-    cp "$scratch/packages/${hash%"$suffix"}/$suffix" "$scratch/$file"
-done < "$scratch/inventory"
-mkdir -p "$root/workshop/closure"
-cp "$scratch/ecu.c" "$scratch/botapi.c" "$root/workshop/closure/"
-chmod 644 "$root/workshop/closure/ecu.c" "$root/workshop/closure/botapi.c"
+    --package-store "$scratch/packages" > /dev/null
+install -d -m 755 "$root/workshop/closure"
+"${HIRSEL:-hirsel}" prepare-closure "$scratch/ecu.hpk" --max-bytes 1048576 --max-packages 2 \
+    --output "$root/workshop/closure/ecu.closure"
+chmod 644 "$root/workshop/closure/ecu.closure"

@@ -6,8 +6,8 @@ pkg_v1.Package(
     ],
     dependencies: [
         ("mcp", Toolchain(package: "mcp", major: 1, authority: [])),
-        ("workshop", Path(package: "local/workshop", major: 1, path: "../workshop", authority: [Loader, Compiler, Net, Dir, Clock, Tasks, Random, Process, Stderr, Args, Secret, Cred])),
-        ("game", Path(package: "local/arena", major: 1, path: "../arena", authority: [Net, Dir, Clock, Tasks, Random, Process, Stderr, Args, Secret, Cred])),
+        ("workshop", Path(package: "local/workshop", major: 1, path: "../workshop", authority: [Loader, Compiler, Net, Dir, Clock, Tasks, Random, Process, Stderr, Args])),
+        ("game", Path(package: "local/arena", major: 1, path: "../arena", authority: [Net, Dir, Clock, Tasks, Random, Process, Stderr, Args])),
         ("directory", Path(package: "local/directory", major: 1, path: "../directory", authority: [Dir, Clock, Random])),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         ("store", Toolchain(package: "store", major: 1, authority: [])),

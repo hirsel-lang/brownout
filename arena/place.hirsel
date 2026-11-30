@@ -33,14 +33,17 @@ pub fn main(data: Dir, assets: Dir, net: Net, clock: Clock, random: Random, task
         let mut key: Bytes = list.new()
         list.fill(mut key, 32u64, 0u8)
         host.random(random, mut key)
-        let access = session.Access(setup: clone(setup), owner_key: clone(key), clock, random, net, workshop_at: workshop.address())
+        let (commands, pending): (Sender[session.CommandRequest], Receiver[session.CommandRequest]) =
+            channel.new(INPUT_LIMIT)
+        let access = session.Access(setup: clone(setup), owner_key: take key, clock, random, net,
+            workshop_at: workshop.address(), commands: take commands)
         let grants = session.grants(access, 65536u64)
         let mut wire = runner.wire_defaults(1048576u64)
         wire.n_granted = 4194304u64
         wire.n_pool = 67108864u64
         wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 18u64, 1u64, 1u32,
             0u64))
-        let cfg = runner.PlaceConfig(backing: Disk(data), sizes: store.default_settings(),
+        let cfg = runner.PlaceConfig(backing: runner.disk_backing(data), sizes: store.default_settings(),
             selection: runner.launch_selection(args) ?=> Usage, place: code.describe(register),
             n_place: PLACE_BYTES, on_migrate: None, schema: code.describe(schema),
             session: take wire, max_sessions: 18u64, proxies: list.new(), publisher_bytes: Some(
@@ -49,10 +52,10 @@ pub fn main(data: Dir, assets: Dir, net: Net, clock: Clock, random: Random, task
             wire: Some(runner.wire(code.describe(session.bind), 1048576u64, runner.DEFAULT_STEPS)),
             grants: Some(take grants), triggers: None, idle: None)
         let status = result.unwrap(runner.status_root())
-        let work = session.Driver(status: latest.handle(status), access: session.Access(
-            setup: clone(setup), owner_key: take key, clock, random, net, workshop_at: workshop.address()), tasks,
+        let work = session.Driver(status: latest.handle(status), access: take access, tasks,
             config: checkpoint.Config(id: setup.id, seed: setup.seed, revision: checkpoint.revision(
-            designs), floor: setup.floor, hazards: setup.hazards, roster: take designs))
+            designs), floor: setup.floor, hazards: setup.hazards, roster: take designs),
+            commands: take pending)
         let (halt, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
         let (requested, seen): (Sender[()], Receiver[()]) = channel.new(1u64)
         let forward = task.spawn(tasks, bytes 4096u64, (take stop, channel.sender(halt),

@@ -2536,20 +2536,44 @@ function toSnapshot(m) {
   return { tick, moatR: m.moat, phases, live: bots.length, parts: Number(parts),
     faults: Number(faults), ...m.latency, hz, bots, debris, events, hottest };
 }
-export function snapshotPages(onSnapshot) {
+export function watchSnapshots(admission, onSnapshot) {
+  let room;
   let frame = null;
-  return (_from, page) => {
-    if (page.head.tag === 'Some') frame = { tick: page.tick, ...page.head.value, bots: [] };
-    if (!frame || frame.tick !== page.tick || frame.bots.length !== page.offset) {
-      frame = null;
-      return;
-    }
-    frame.bots.push(...page.bots);
-    if (page.end) {
-      onSnapshot(frame);
-      frame = null;
-    }
-  };
+  let batch = [];
+  room = admission(undefined, {
+    onMessage(from, page, direct) {
+      if (direct) return;
+      const incarnation = room.incarnation;
+      if (!batch.length) queueMicrotask(() => {
+        const pages = batch;
+        batch = [];
+        for (const [life, sender, p] of pages) {
+          if (life === undefined || life !== room.incarnation) continue;
+          if (p.head.tag === 'Some' && p.offset === 0) {
+            frame = { life, sender, image: { tick: p.tick, ...p.head.value, bots: [] } };
+          }
+          if (frame?.life !== life || frame.sender !== sender || frame.image.tick !== p.tick ||
+              frame.image.bots.length !== p.offset) {
+            frame = null;
+            continue;
+          }
+          frame.image.bots.push(...p.bots);
+          if (p.end) {
+            onSnapshot(frame.image, life);
+            frame = null;
+          }
+        }
+      });
+      batch.push([incarnation, from, page]);
+    },
+    // The SDK reports the Part's gap after its messages. Clear the previous
+    // partial image before consuming any of those messages.
+    onGap() { frame = null; },
+    onPeers(_peers, change) {
+      if (change.renewed) frame = null;
+    },
+  });
+  return room;
 }
 const rate = { tick: 0, at: null };
 
@@ -2674,10 +2698,14 @@ async function connect() {
     const v = sub.value();
     if (generation === net.generation && v.tag === 'Ready') onLayout(v.value);
   });
-  net.room = api.room.session.admission(undefined, {
-    onMessage: snapshotPages((message) => {
-      if (generation === net.generation && net.layout.value().tag === 'Ready') onSnapshot(toSnapshot(message));
-    }),
+  let imageLife;
+  net.room = watchSnapshots(api.room.session.admission, (message, life) => {
+    if (generation !== net.generation || net.layout.value().tag !== 'Ready') return;
+    if (imageLife !== life) {
+      live.buf.length = 0; live.fired = -1; live.offset = null; rate.at = null;
+      imageLife = life;
+    }
+    onSnapshot(toSnapshot(message));
   });
   refreshCustom();
 }
