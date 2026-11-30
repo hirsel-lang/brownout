@@ -52,12 +52,12 @@ fn run_tick(host: Runtime, mut live: Map[Bytes, Live], tick: game.workshop.Tick)
         return Error("invalid arena ECU input")
     }
     if let Some(fit) = map.get(live, tick.owner) {
-        return Ok(Some(actuate(fit, tick)))
+        return Ok(if fit.generation == tick.generation { Some(actuate(fit, tick)) } else { None })
     }
     let Some(take restored) = recover(host, tick.owner)? else { return Ok(None) }
-    let answer = actuate(restored, tick)
+    let answer = if restored.generation == tick.generation { Some(actuate(restored, tick)) } else { None }
     map.insert(mut live, clone(tick.owner), take restored)
-    Ok(Some(take answer))
+    Ok(take answer)
 }
 
 fn workshop(take job: (Runtime, Receiver[game.workshop.Job])) waits {
@@ -75,6 +75,10 @@ fn workshop(take job: (Runtime, Receiver[game.workshop.Job])) waits {
                     commit(host, subject, take selected)
                 })
                 let _ = channel.try_send(reply, take result)
+            },
+            Select(take owner, take reply) => {
+                let answer = select_design(host, owner)
+                let _ = channel.try_send(reply, take answer)
             },
             Run(take tick, take reply) => {
                 let answer = run_tick(host, mut live, tick)
@@ -106,6 +110,17 @@ pub fn compile_error(take problem: compiler.CompileError) -> game.workshop.Reply
 fn connect_writer(a: Runtime) -> Result[runner.client.Client, runner.client.CallError] waits {
     runner.client.client_at(a.net, a.clock, a.random, a.keys, std.wsock.defaults(), game.workshop.address(),
         b"localhost", Some(clone(a.writer)), None, 5000u64)
+}
+
+fn select_design(a: Runtime, owner: Bytes) -> Result[Option[game.workshop.Fit], String] waits {
+    let mut client = connect_writer(a) ?=> |_| "workshop writer unavailable"
+    let reply = runner.client.call(mut client, runner.client.unrecovered_entry(code.describe(
+        entries.spawn_design)), clone(owner), 5000u32)
+    runner.client.close(take client)
+    match take reply {
+        Ok(runner.client.Replied(answer: Returned(Ok(take fit)), ..)) => Ok(take fit),
+        _ => Error("workshop design unavailable"),
+    }
 }
 
 fn recover(a: Runtime, owner: Bytes) -> Result[Option[Live], String] waits {
@@ -181,6 +196,9 @@ pub fn submit(a: game.workshop.Access, player: runner.Caller, take request: game
         Ok(take parsed) => take parsed,
         Error(take why) => return Ok(Refused(take why)),
     }
+    if string.byte_len(design.name) > 80u64 {
+        return Ok(Refused("design name exceeds 80 bytes"))
+    }
     let report = game.parts.check(design)
     if list.len(report.errors) != 0 {
         return Ok(Refused(string.from(report.errors[0])))
@@ -237,6 +255,8 @@ pub fn submit(a: game.workshop.Access, player: runner.Caller, take request: game
 
 pub fn register(mut r: runner.Registry[game.workshop.Access, entries.Tables]) -> Result[(),
     runner.RegisterError] {
+    runner.granted(mut r, code.describe(game.workshop.select), 2097152u64, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut r, code.describe(entries.spawn_design), 2097152u64, runner.DEFAULT_STEPS)?
     runner.granted(mut r, code.describe(game.workshop.execute), 4194304u64, runner.DEFAULT_STEPS)?
     runner.granted(mut r, code.describe(submit), 6291456u64, 4000000000u64)?
     runner.transact_recovered(mut r, code.describe(entries.publish), 2097152u64,
@@ -291,6 +311,8 @@ pub fn main(data: Dir, assets: Dir, c: Compiler, bots: Loader, net: Net, clock: 
             code.describe(submit)))))
         result.unwrap(runner.triggers.allow(mut allowed, result.unwrap(runner.triggers.granted(
             code.describe(game.workshop.execute)))))
+        result.unwrap(runner.triggers.allow(mut allowed, result.unwrap(runner.triggers.granted(
+            code.describe(game.workshop.select)))))
         let call = runner.CallMint(mint: runner.Mint(seed: game.workshop.Access(jobs: channel.sender(to),
             writer: clone(writer), compiler: c, loader: bots, assets), mint: mint,
             mint_bytes: 65536u64, mint_steps: runner.DEFAULT_STEPS), entries: take allowed)

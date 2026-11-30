@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -55,15 +57,18 @@ class WebDriver:
             time.sleep(0.05)
         raise RuntimeError("WebDriver did not start")
 
-    def run_probe(self, capabilities, origin, source, private):
+    def run_probe(self, capabilities, origin, source, private, token):
         session = self.request("POST", "/session", {"capabilities": {"alwaysMatch": capabilities}})
         path = f"/session/{session['sessionId']}"
         browser = session["capabilities"]
         print(f"Browser: {browser['browserName']} {browser['browserVersion']}", flush=True)
         try:
-            # This plain-text asset gives the probe the lobby origin without
-            # running the renderer or opening another game session.
             self.request("POST", path + "/url", {"url": origin + "/abi.hirsel"})
+            self.request("POST", path + "/execute/sync", {
+                "script": "localStorage.setItem('brownout_token', arguments[0]);",
+                "args": [token],
+            })
+            self.request("POST", path + "/url", {"url": origin + "/?debug"})
             self.request("POST", path + "/timeouts", {"script": None})
             return self.request("POST", path + "/execute/async", {
                 "script": RUN_PROBE,
@@ -71,6 +76,33 @@ class WebDriver:
             })
         finally:
             self.request("DELETE", path)
+
+
+def deploy_probe_design(token):
+    root = Path(__file__).resolve().parents[1]
+    blueprint = json.loads((root / "bots/wedge/blueprint.json").read_text(encoding="utf-8"))
+    blueprint["name"] = "Browser Probe"
+    source = (root / "bots/wedge/brain.hirsel").read_text(encoding="utf-8")
+    command = [
+        os.environ.get("HIRSEL", "hirsel"),
+        "call",
+        os.environ.get("BROWNOUT_WORKSHOP", str(root / "bin/workshop-place")),
+        "--url", "ws://127.0.0.1:8106/hirsel",
+        "--credential-env", "BROWNOUT_PROBE_TOKEN",
+        "--set", "cli.call_timeout_ms=60000",
+        "--", "main/submit",
+        "--operation", '{"tag":"Deploy"}',
+        "--blueprint", json.dumps(blueprint),
+        "--source", source,
+    ]
+    result = subprocess.run(command, env={**os.environ, "BROWNOUT_PROBE_TOKEN": token},
+                            text=True, capture_output=True, check=False)
+    if result.returncode:
+        raise RuntimeError(f"probe deployment failed: {result.stderr.strip() or result.stdout.strip()}")
+    reply = json.loads(result.stdout)
+    if reply.get("tag") != "Returned" or reply.get("value", {}).get("tag") != "Deployed":
+        raise RuntimeError(f"probe deployment refused: {reply}")
+    print("Workshop published the probe player's custom chassis", flush=True)
 
 
 def main():
@@ -95,6 +127,8 @@ def main():
     names = (args.driver,) if args.driver else ("chromedriver", "geckodriver")
     for name in names:
         executable = shutil.which(name)
+        if not executable and args.browser_binary and name == "chromedriver":
+            executable = shutil.which(str(Path(args.browser_binary).expanduser().with_name(name)))
         if executable:
             break
     else:
@@ -113,20 +147,25 @@ def main():
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         driver_port = reserved.getsockname()[1]
+    token = secrets.token_hex(32)
+    deploy_probe_design(token)
     driver = WebDriver(driver_port)
     with tempfile.TemporaryFile() as log, subprocess.Popen(
         [executable, f"--port={driver_port}"], stdout=log, stderr=subprocess.STDOUT,
     ) as process:
         try:
             driver.wait_ready(process)
-            result = driver.run_probe({"browserName": browser, option: options}, origin, source, private)
+            result = driver.run_probe({"browserName": browser, option: options}, origin, source, private, token)
         except (OSError, RuntimeError):
             log.seek(0)
             print(log.read().decode(errors="replace"), file=sys.stderr, end="")
             raise
         finally:
             if process.poll() is None:
-                process.terminate()
+                inspected = subprocess.run(["ps", "-o", "comm=", "-p", str(process.pid)],
+                                           capture_output=True, text=True, check=False)
+                if process.poll() is None and inspected.stdout.strip() == Path(executable).name:
+                    process.terminate()
 
     for message in result["messages"]:
         print(message)

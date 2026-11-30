@@ -4,6 +4,7 @@ pub type Body: codec + send {
     slot: u64,
     bot: arena.Bot,
     memory: brains.Mem,
+    custom: Option[parts.Design],
 }
 
 pub type Image: codec + send {
@@ -65,7 +66,10 @@ pub fn image(w: arena.World) -> Image {
     let mut bodies: List[Body] = list.new()
     for i in 0u64 .. list.len(w.bots) {
         if w.bots[i].serial != 0 || w.bots[i].live {
-            list.push(mut bodies, Body(slot: i, bot: clone(w.bots[i]), memory: clone(w.mems[i])))
+            let id: u64 = int.widen(w.bots[i].design)
+            let custom: Option[parts.Design] = if w.bots[i].live && id >= roster.COUNT { Some(clone(w.designs[id])) } else { None }
+            list.push(mut bodies, Body(slot: i, bot: clone(w.bots[i]), memory: clone(w.mems[i]),
+                custom: take custom))
         }
     }
     let mut debris: List[(u64, arena.Debris)] = list.new()
@@ -85,6 +89,9 @@ pub fn resume(config: Config, saved: Image) -> arena.World {
     w.tick = saved.tick
     w.rng = std.rand.new(saved.rng.0, saved.rng.1)
     for body in saved.bodies {
+        if let Some(d) = view body.custom {
+            arena.restore_custom(mut w, int.widen(body.bot.design), clone(d))
+        }
         w.bots[body.slot] = clone(body.bot)
         w.mems[body.slot] = clone(body.memory)
     }

@@ -424,6 +424,32 @@ pub fn spawn_at(mut w: World, design: u64, x: f64, y: f64, yaw: f64, client: u32
     Some(slot)
 }
 
+// A custom chassis uses a design index reserved for its physical slot.
+pub fn restore_custom(mut w: World, id: u64, take design: parts.Design) {
+    let dummy: parts.Design = clone(w.designs[roster.DUMMY])
+    let dummy_layout = w.full[roster.DUMMY]
+    while list.len(w.designs) <= id {
+        list.push(mut w.designs, clone(dummy))
+        list.push(mut w.full, dummy_layout)
+        list.push(mut w.brain_of, brains.IDLE)
+    }
+    w.full[id] = parts.layout(design.parts, parts.full_mask(list.len(design.parts)))
+    w.designs[id] = take design
+}
+
+pub fn spawn_custom(mut w: World, take design: parts.Design, generation: u64, client: u32)
+    -> Option[u64] {
+    for slot in 0u64 .. MAX_BOTS {
+        if w.bots[slot].live { continue }
+        let id = roster.COUNT + slot
+        restore_custom(mut w, id, take design)
+        let Some(at) = spawn(mut w, id, client) else { return None }
+        w.mems[at] = Custom(generation, None)
+        return Some(at)
+    }
+    None
+}
+
 /// Drops design `design` at a random clear spot on the open floor.
 pub fn spawn(mut w: World, design: u64, client: u32) -> Option[u64] {
     let mut x: f64 = 0.0

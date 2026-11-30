@@ -52,8 +52,16 @@ pub type Actuation: codec + send {
     site: u64,
 }
 
+pub type Fit: codec + send {
+    generation: u64,
+    design: parts.Design,
+}
+
+pub type Selection: codec + send = Premade(u16) | Published(Fit)
+
 pub type Job: send = Fit(Bytes, Design, compiler.ExportRef[botapi.abi.Entry], Sender[Reply]) | Run(
-    Tick, Sender[Result[Option[Actuation], String]])
+    Tick, Sender[Result[Option[Actuation], String]]) | Select(Bytes,
+    Sender[Result[Option[Fit], String]])
 
 pub type Access: send {
     jobs: Sender[Job],
@@ -76,5 +84,19 @@ pub fn execute(grant: Access, caller: runner.Caller, take tick: Tick) -> Result[
     Ok(match channel.receive(from) {
         Ok(take r) => take r,
         Error(_) => Error("workshop stopped")
+    })
+}
+
+pub fn select(grant: Access, caller: runner.Caller, take owner: Bytes) ->
+    Result[Result[Option[Fit], String], Capacity] waits {
+    if caller.issuer != ARENA { return Ok(Error("arena required")) }
+    let (to, from): (Sender[Result[Option[Fit], String]], Receiver[Result[Option[Fit], String]]) =
+        channel.new(1u64)
+    if let Error(_) = channel.try_send(grant.jobs, Select(take owner, take to)) {
+        return Ok(Error("workshop busy"))
+    }
+    Ok(match channel.receive(from) {
+        Ok(take r) => take r,
+        Error(_) => Error("workshop stopped"),
     })
 }

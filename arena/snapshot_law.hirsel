@@ -30,21 +30,29 @@ fn snapshot_test_place(mut r: runner.Registry[session.Access, main.Tables]) -> R
         runner.DEFAULT_STEPS)
 }
 
+fn scenario_bind(access: session.Access, token: Bytes) -> Result[runner.BoundCaller,
+    runner.BindRefusal] waits {
+    if token == b"scenario player" {
+        return Ok(runner.BoundCaller(caller: store.Caller(issuer: directory.arenas.PLAYER,
+            subject: b"scenario player"), expires_at_ms: None))
+    }
+    session.bind(access, token)
+}
+
 fn snapshot_fixture(scratch: Dir, access: session.Access, tasks: Tasks) -> runner.PlaceConfig[
     session.Access, main.Tables, session.Access] {
     let mut wire = runner.wire_defaults(1048576u64)
     wire.n_pool = 67108864u64
     wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 2u64, 1u64, 1u32, 0u64))
-    let grants: runner.Grants[session.Access, main.Tables, session.Access] = runner.Grants(
-        attempt: None, call: None, claim: None, bind: Some(runner.Mint(seed: clone(access),
-        mint: session.mint, mint_bytes: 65536u64, mint_steps: runner.DEFAULT_STEPS)))
+    wire.n_granted = 4194304u64
+    let grants = session.grants(access, 65536u64)
     runner.PlaceConfig(backing: Temp(scratch), sizes: store.default_settings(), selection: Current(
         0u64), place: code.describe(snapshot_test_place), n_place: main.PLACE_BYTES,
         on_migrate: None, schema: code.describe(main.schema), session: take wire,
         max_sessions: 2u64, proxies: list.new(), publisher_bytes: Some(33554432u64), listen: Tcp(
         Addr(ip: V4(0x7f000001u32), port: 0u16)), net: access.net, tasks, clock: access.clock,
         random: access.random, stop: runner.Stop(lag_ms: 0u64, grace_ms: 1000u64), wire: Some(
-        runner.wire(code.describe(session.bind), 1048576u64, runner.DEFAULT_STEPS)), grants: Some(
+        runner.wire(code.describe(scenario_bind), 1048576u64, runner.DEFAULT_STEPS)), grants: Some(
         take grants), triggers: None, idle: None)
 }
 
@@ -65,7 +73,7 @@ fn world_snapshot(world: arena.World, revision: Bytes) -> session.Snapshot {
                 design: bot.design, mask: bot.mask, x: arena.q16(bot.p.x, 100.0), y: arena.q16(
                 bot.p.y, 100.0), z: arena.q16(bot.p.z, 100.0), qw: arena.q16(bot.q.w, 32000.0),
                 qx: arena.q16(bot.q.x, 32000.0), qy: arena.q16(bot.q.y, 32000.0), qz: arena.q16(
-                bot.q.z, 32000.0), score: bot.score))
+                bot.q.z, 32000.0), score: bot.score, ecu: session.ecu(world, bot), custom: None))
         }
     }
     for i in 0u64 .. list.len(world.debris) {
@@ -77,7 +85,10 @@ fn world_snapshot(world: arena.World, revision: Bytes) -> session.Snapshot {
         }
     }
     session.Snapshot(tick: world.tick, revision: clone(revision), moat: world.moat_r,
-        bots: take bots, debris: take debris)
+        bots: take bots, debris: take debris, telemetry: session.Telemetry(phases: [
+        arena.hazard_phase(world, 0u64), arena.hazard_phase(world, 1u64),
+        arena.hazard_phase(world, 2u64), arena.hazard_phase(world, 3u64)],
+        parts: arena.part_count(world), faults: world.faults, hottest: world.hottest), latency: session.Latency(p50: 0u32, p99: 0u32, max: 0u32), events: list.new())
 }
 
 fn assert_snapshot(mut client: runner.client.Client, sub: runner.client.Subscription[session.Frame],
@@ -111,7 +122,7 @@ fn seeded_snapshot_subscription(bots: Dir, scratch: Dir, clock: Clock, tasks: Ta
     let owner_key = b"test tick owner"
     let access = session.Access(setup: directory.arenas.Setup(id: config.id, seed,
         floor: config.floor, hazards: config.hazards), owner_key: clone(owner_key), clock, random,
-        net)
+        net, workshop_at: workshop.address())
     let fixture = result.unwrap(runner.fixture.start(snapshot_fixture(scratch, access, tasks),
         5000u64))
     let keys = result.unwrap(runner.client.entry_keys(code.describe(snapshot_test_place)))
@@ -138,7 +149,7 @@ fn seeded_snapshot_subscription(bots: Dir, scratch: Dir, clock: Clock, tasks: Ta
             code.describe(main.advance)), main.Advance(tick, inputs: 0u64),
             5000u32))
         if let Returned(Ok(at)) = reply.answer {
-            if at != tick {
+            if at.tick != tick {
                 fail("advance acknowledged a different tick")
             }
         } else {
@@ -153,6 +164,66 @@ fn seeded_snapshot_subscription(bots: Dir, scratch: Dir, clock: Clock, tasks: Ta
         fail("seeded run did not publish a snapshot larger than 8 KiB")
     }
     runner.client.close(take client)
+    let _ = result.unwrap(runner.fixture.end(take fixture, 5000u64))
+    Ok(())
+}
+
+@test
+fn workshop_down_spawn(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks, net: Net) ->
+    Result[(), ()] waits {
+    let catalog = result.unwrap(roster.load(bots))
+    let config = checkpoint.Config(id: 1u64, seed: 7010u64, revision: checkpoint.revision(catalog),
+        floor: 0u64, hazards: false, roster: take catalog)
+    // Reserve a loopback endpoint, then close it before the arena dials.
+    let (take listener, workshop_at) = result.unwrap(host.listen(net, Addr(ip: V4(0x7f000001u32),
+        port: 0u16), 1u16))
+    let _ = take listener
+    let random = provide.random(7010u64)
+    let owner_key = b"scenario tick"
+    let access = session.Access(setup: directory.arenas.Setup(id: config.id, seed: config.seed,
+        floor: config.floor, hazards: config.hazards), owner_key: clone(owner_key), clock, random,
+        net, workshop_at)
+    let mut place = snapshot_fixture(scratch, access, tasks)
+    place.place = code.describe(main.register)
+    place.max_sessions = 4u64
+    place.session.n_relay = option.unwrap(runner.room_relay_bytes(place.session.room_policy,
+        4u64, 1u64, 1u32, 0u64))
+    let fixture = result.unwrap(runner.fixture.start(take place, 5000u64))
+    let status = result.unwrap(runner.status_root())
+    let ready = runner.fixture.status(fixture)
+    let address = option.unwrap(ready.addr)
+    latest.publish(status, arc.new(take ready))
+    let driver = task.spawn(tasks, bytes 16777216u64, session.Driver(status: latest.handle(status),
+        access: clone(access), tasks, config: clone(config)), session.drive)
+    let keys = result.unwrap(runner.client.entry_keys(code.describe(main.register)))
+    let mut owner = result.unwrap(runner.client.client_at(net, clock, random, keys,
+        std.wsock.defaults(), address, b"localhost", Some(take owner_key), None, 5000u64))
+    let mut player = result.unwrap(runner.client.client_at(net, clock, random, keys,
+        std.wsock.defaults(), address, b"localhost", Some(b"scenario player"), None, 5000u64))
+    let sub = result.unwrap(runner.client.subscribe(mut owner, runner.client.query_as_entry(
+        code.describe(session.snapshot_rows), session.snapshot_slots()), (), 5000u64))
+    let _ = result.unwrap(runner.client.seen_at(mut owner, sub, 1u64, 5000u64))
+    let spawn = result.unwrap(runner.client.call(mut player, runner.client.granted_entry(
+        code.describe(session.spawn)), session.SpawnRequest(arena_id: config.id, premade: Some(0u16)), 5000u32))
+    let read = result.unwrap(runner.client.call(mut owner, runner.client.unrecovered_entry(
+        code.describe(main.boot)), take config, 5000u32))
+    let runner.client.Replied(answer: Returned(Ok(at)), version) = take read else {
+        fail("arena stopped answering after refused spawn")
+    }
+    let after = runner.client.seen_at(mut owner, sub, version + 6u64, 1000u64)
+    if let Ok(seen) = after {
+        if seen.value.tick <= at || list.len(seen.rows) != 0 {
+            fail("workshop-down spawn changed the arena or stopped the tick")
+        }
+    } else {
+        fail("the arena stopped publishing ticks after a workshop-down spawn")
+    }
+    if let Returned(Error(Workshop)) = spawn.answer {} else {
+        fail("the player did not receive a workshop refusal")
+    }
+    let _ = task.cancel_join(take driver)
+    runner.client.close(take player)
+    runner.client.close(take owner)
     let _ = result.unwrap(runner.fixture.end(take fixture, 5000u64))
     Ok(())
 }

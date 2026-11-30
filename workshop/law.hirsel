@@ -30,7 +30,7 @@ fn reports(clock: Clock, bots: Dir, a: store.Caller, b: store.Caller, live: Map[
     let tables = result.unwrap(store.bind_declaration(mut db, Migrate, game.main.schema))
     let roster = result.unwrap(game.roster.load(bots))
     let cfg = game.checkpoint.Config(id: 1u64, seed: 7003u64, revision: game.checkpoint.revision(
-        roster), floor: 0u64, hazards: false, roster: take roster)
+        roster), floor: 0u64, hazards: false, roster: clone(roster))
     let author = store.Caller(issuer: game.main.TICK_OWNER, subject: b"tick")
     let made_args: (game.main.Tables, store.Caller, game.checkpoint.Config) = (clone(tables), clone(
         author), take cfg)
@@ -41,10 +41,13 @@ fn reports(clock: Clock, bots: Dir, a: store.Caller, b: store.Caller, live: Map[
     let Ok(Committed(_)) = made else {
         fail("arena boot failed")
     }
-    let input_args: (game.main.Tables, store.Caller) = (clone(tables), clone(a))
+    let input_args: (game.main.Tables, store.Caller, store.Caller, game.parts.Design) =
+        (clone(tables), clone(author), clone(a), clone(roster.designs[0u64]))
     let input = store.run(mut db, None, input_args, fn(mut tx: store.Tx, env: (game.main.Tables,
-        store.Caller)) -> Result[u32, game.main.Error] {
-        game.main.input(mut tx, env.0, env.1, game.main.Input(arena_id: 1u64, action: Spawn(1u16)))
+        store.Caller, store.Caller, game.parts.Design)) -> Result[u32, game.main.Error] {
+        game.main.spawn_input(mut tx, env.0, env.1, game.main.SpawnInput(player: clone(env.2),
+            arena_id: 1u64, selection: Published(game.workshop.Fit(generation: 1u64,
+            design: clone(env.3)))))
     })
     let Ok(Committed(_)) = input else {
         fail("player spawn failed")
@@ -63,14 +66,14 @@ fn reports(clock: Clock, bots: Dir, a: store.Caller, b: store.Caller, live: Map[
         let mut ecus: List[game.main.EcuResult] = list.new()
         for ecu in frame.ecus {
             let fit = option.unwrap(map.get(live, ecu.call.owner))
-            list.push(mut ecus, game.main.EcuResult(slot: ecu.slot, result: Some(main.actuate(fit, ecu.call))))
+            list.push(mut ecus, game.main.EcuResult(slot: ecu.slot, result: main.actuate(fit, ecu.call)))
         }
         let request = game.main.Advance(tick: frame.tick, inputs: frame.inputs)
         let tick_args: (game.main.Tables, store.Caller, game.main.Advance, game.main.Stage) =
             (clone(tables), clone(author), request, game.main.Stage(tick, ecus: take ecus))
         let ticked = store.run(mut db, None, take tick_args,
             fn(mut tx: store.Tx, env: (game.main.Tables, store.Caller, game.main.Advance,
-                game.main.Stage)) -> Result[u64, game.main.Error] {
+                game.main.Stage)) -> Result[game.main.Advanced, game.main.Error] {
             game.main.stage(mut tx, env.0, env.1, clone(env.3))?
             game.main.advance(mut tx, env.0, env.1, env.2)
         })

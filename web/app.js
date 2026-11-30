@@ -49,7 +49,7 @@ let fxClock = 0;                            // seconds of effect time (slows in 
 
 // The player's MCP bearer token: made once, kept in this browser, and sent on
 // the Runner sessions so a deploy by the player's agent is announced in this tab.
-const TOKEN_KEY = 'brownout_token', CUSTOM_KEY = 'brownout_custom';
+const TOKEN_KEY = 'brownout_token';
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* storage is blocked: the value lasts this page */ } },
@@ -72,7 +72,7 @@ const pose = {
   seen: new Int32Array(256).fill(-1),
   x: new Float32Array(256), y: new Float32Array(256), z: new Float32Array(256),
   yaw: new Float32Array(256), flags: new Uint8Array(256), fault: new Uint8Array(256),
-  design: new Uint8Array(256), score: new Uint16Array(256), spin: new Float32Array(256),
+  design: new Float64Array(256), score: new Uint16Array(256), spin: new Float32Array(256),
 };
 const anim = {
   serial: new Int32Array(256).fill(-1),
@@ -2507,26 +2507,49 @@ function act(action) {
   }).catch((err) => console.warn('brownout: input', err.message));
 }
 
-// Pose and Fragment carry centimetres and Q15-ish quaternions; the renderer
-// draws metres. The arena publishes poses only, so the derived fields hold.
+// Pose and Fragment carry centimetres and Q15-ish quaternions; the renderer draws metres.
 function toSnapshot(m) {
   const bots = m.bots.map((p) => {
-    const x = p.x / 100, y = p.y / 100, z = p.z / 100;
-    const onPad = W && x * x + y * y < W.padR * W.padR && z > W.padH * 0.5;
+    const e = p.ecu;
+    const design = p.custom.tag === 'Some' ? W.premades + p.serial : p.design;
+    if (p.custom.tag === 'Some' && !W.designs[design]) {
+      const d = readPlan(p.custom.value, design);
+      W.designs[design] = d;
+      prepDesign(d);
+    }
     return {
-      slot: p.slot, design: p.design, serial: p.serial, pilot: p.pilot, mask: p.mask, score: p.score,
-      flags: (p.pilot ? FLAG.HUMAN : 0) | (onPad ? FLAG.ON_PAD : 0),
-      x, y, z, qw: p.qw / 32000, qx: p.qx / 32000, qy: p.qy / 32000, qz: p.qz / 32000,
-      spin: 0, act: 0, hp: 1, fault: 0, kills: 0,
+      slot: p.slot, design, serial: p.serial, pilot: p.pilot, mask: p.mask, score: p.score,
+      flags: e.flags, x: p.x / 100, y: p.y / 100, z: p.z / 100,
+      qw: p.qw / 32000, qx: p.qx / 32000, qy: p.qy / 32000, qz: p.qz / 32000,
+      spin: e.spin, act: e.act, hp: e.hp, fault: e.stall ? e.fault : 0, kills: e.kills,
+      ecu: { design, chip: e.chip, steps: Number(e.steps), fault: e.fault, site: e.site,
+        faults: e.faults, faultAge: Number(e.fault_age), score: p.score, kills: e.kills,
+        stall: e.stall, speed: e.speed, parts: Array.from(e.health, (hp) => hp / 100) },
     };
   });
   const debris = m.debris.map((f) => ({ kind: f.kind, hue: f.hue, x: f.x / 100, y: f.y / 100, z: f.z / 100, turn: (f.slot * 2.399) % TAU }));
-  let parts = debris.length;
-  for (const b of bots) for (let k = b.mask; k; k &= k - 1) parts++;
   const tick = Number(m.tick);
   const hz = rate.at === null ? 60 : clamp((tick - rate.tick) / Math.max(1e-3, (performance.now() - rate.at) / 1000), 0, 999);
   rate.tick = tick; rate.at = performance.now();
-  return { tick, moatR: m.moat, phases: [0, 0, 0, 0], live: bots.length, parts, hz, bots, debris, events: [], hottest: NOBODY };
+  const { phases, parts, faults, hottest } = m.telemetry;
+  const events = m.events.map((e) => ({ ...e, x: e.x / 100, y: e.y / 100, z: e.z / 100 }));
+  return { tick, moatR: m.moat, phases, live: bots.length, parts: Number(parts),
+    faults: Number(faults), ...m.latency, hz, bots, debris, events, hottest };
+}
+export function snapshotPages(onSnapshot) {
+  let frame = null;
+  return (_from, page) => {
+    if (page.head.tag === 'Some') frame = { tick: page.tick, ...page.head.value, bots: [] };
+    if (!frame || frame.tick !== page.tick || frame.bots.length !== page.offset) {
+      frame = null;
+      return;
+    }
+    frame.bots.push(...page.bots);
+    if (page.end) {
+      onSnapshot(frame);
+      frame = null;
+    }
+  };
 }
 const rate = { tick: 0, at: null };
 
@@ -2547,24 +2570,20 @@ function onSnapshot(s) {
 // The bot this player drives is the pose with the pilot number its inputs returned.
 function findOwn() {
   const s = live.buf[live.buf.length - 1];
-  let slot = NOBODY;
-  if (s && net.pilot) for (const b of s.bots) if (b.pilot === net.pilot) { slot = b.slot; break; }
+  const bot = net.pilot && s && s.bots.find((b) => b.pilot === net.pilot);
+  const slot = bot ? bot.slot : NOBODY;
+  const id = bot && bot.design >= W.premades && W.designs[bot.design].name === custom.name ? bot.design : -1;
+  if (id !== custom.id) { custom.id = id; paintCustom(); }
   if (slot !== me.slot) onOwn(slot);
+  if (bot) me.auto = Boolean(bot.flags & FLAG.AUTO);
   me.ecu = inspected(s);
 }
 
-// The inspector reads the selected or driven bot's pose and design.
 function inspected(s) {
-  const slot = sel.slot !== NOBODY ? sel.slot : me.slot;
+  const slot = sel.slot !== NOBODY ? sel.slot : me.slot !== NOBODY ? me.slot : s?.hottest ?? NOBODY;
   me.ecuSlot = slot;
   const i = s && slot !== NOBODY ? s.bySlot[slot] : -1;
-  if (i < 0 || !W) return null;
-  const b = s.bots[i], d = W.designs[b.design];
-  if (!d) return null;
-  return {
-    design: b.design, chip: d.chip, steps: d.steps, fault: 0, site: 0, faults: 0, faultAge: 65535,
-    score: b.score, kills: 0, stall: 0, speed: 0, parts: d.parts.map((_, k) => ((b.mask >>> k) & 1 ? 1 : 0)),
-  };
+  return i >= 0 ? s.bots[i].ecu : null;
 }
 
 const ROOM_PASS_PREFIX = 'brownout.room.pw.';
@@ -2613,6 +2632,7 @@ function leaveArena() {
   net.generation++;
   const arena = net.arena;
   net.arena = null; net.room = null; net.layout = null; net.pilot = 0;
+  custom.id = -1; custom.name = '';
   if (arena) arena.then(({ client }) => client.close(), () => {});
   onOwn(NOBODY); me.ecu = null;
   live.buf.length = 0; live.fired = -1; live.offset = null; rate.at = null;
@@ -2655,16 +2675,23 @@ async function connect() {
     if (generation === net.generation && v.tag === 'Ready') onLayout(v.value);
   });
   net.room = api.room.session.admission(undefined, {
-    onMessage: (_from, message) => { if (generation === net.generation) onSnapshot(toSnapshot(message)); },
+    onMessage: snapshotPages((message) => {
+      if (generation === net.generation && net.layout.value().tag === 'Ready') onSnapshot(toSnapshot(message));
+    }),
   });
+  refreshCustom();
 }
 
 // What the old Welcome carried, now the arena's typed `layout` query value.
-function onLayout(l) {
-  const designs = l.designs.map((d, id) => ({
+function readPlan(d, id) {
+  return {
     id, name: d.name, dir: d.dir, chip: d.chip, hue: d.hue, cost: Number(d.cost), mass: d.mass, steps: Number(d.steps),
     parts: d.parts.map((p) => ({ kind: p.kind, gx: p.gx, gy: p.gy, gz: p.gz, face: p.face })),
-  }));
+  };
+}
+
+function onLayout(l) {
+  const designs = l.designs.map(readPlan);
   const next = {
     arenaR: l.arena_r, padR: l.pad_r, padH: l.pad_h, rampEnd: l.ramp_end, rampHalf: l.ramp_half, moatShrink: l.moat_shrink,
     hazards: l.hazards.map((h) => ({ kind: h.kind, x: h.x, y: h.y, r: h.r })), premades: Number(l.premades), designs,
@@ -2675,27 +2702,29 @@ function onLayout(l) {
   ins.code.clear(); ins.pending.clear();
   const shown = W.designs[ins.design];
   if (shown) showDesign(shown); else { ins.design = -1; ins.shown = null; }
-  restoreCustom();
   paintCustom();
   paintPilot();
 }
 
-function setCustom(id, name) {
-  custom.id = id; custom.name = name;
-  store.set(CUSTOM_KEY, id < 0 ? '' : JSON.stringify({ id, name, token: playerToken }));
-}
-
-// After a reload the deployed bot is taken back only if this token deployed
-// that id under that name.
-function restoreCustom() {
-  let c = custom.id >= 0 ? custom : null;
-  if (!c) {
-    try { const saved = JSON.parse(store.get(CUSTOM_KEY)); if (saved && saved.token === playerToken) c = saved; } catch { /* nothing saved */ }
+async function refreshCustom() {
+  if (!net.arena) return;
+  const generation = net.generation;
+  try {
+    const { api } = await net.arena;
+    const published = settled(await api.call.session.deployed(undefined));
+    if (generation !== net.generation) return;
+    const name = published.tag === 'Some' ? published.value : '';
+    if (name !== custom.name) {
+      custom.name = name;
+      custom.freshAt = performance.now();
+      findOwn();
+      paintCustom();
+    }
+  } catch (err) {
+    if (generation === net.generation && err.reason !== 'Workshop') console.warn('brownout: deployment', err.message);
   }
-  const d = c && Number.isInteger(c.id) && c.id >= W.premades ? W.designs[c.id] : undefined;
-  if (d && d.name === c.name) { custom.id = d.id; custom.name = d.name; }
-  else if (custom.id >= 0 || c) setCustom(-1, '');
 }
+setInterval(() => { if (!$('mcp').hidden) refreshCustom(); }, 2000);
 
 function paintCustom() { syncCards(); paintMcp(); }
 
@@ -2878,9 +2907,8 @@ function paintProof(s) {
   put('p-bots', String(s.live));
   put('p-parts', String(s.parts));
   put('p-hz', s.hz.toFixed(1));
-  // The arena publishes poses, not its tick timings or ECU fault count.
-  put('p-lat', '–');
-  put('p-faults', '–');
+  put('p-lat', `${s.p50} / ${s.p99} / ${s.max}`);
+  put('p-faults', s.faults.toLocaleString('en-US'));
 }
 
 const CHIP_TIER = ['T0', 'T1', 'T2'];
@@ -2909,22 +2937,32 @@ function planSvg(d) {
   return out.join('');
 }
 
-function dropIn(d) {
+async function dropIn(d) {
   sound.arm();
   if (clip) exitReplay();
-  act({ tag: 'Spawn', value: d.id });
-  sound.swell();
-  toast(d.name, 'dropping in');
-  canvas.focus();
-  me.asked = d.id;
+  if (!net.arena) return;
+  const generation = net.generation;
+  try {
+    const { api } = await net.arena;
+    const premade = d && !isCustom(d) ? { tag: 'Some', value: d.id } : { tag: 'None' };
+    const pilot = settled(await api.call.session.spawn({ arena_id: arenaRef.id, premade }));
+    if (generation !== net.generation) return;
+    net.pilot = pilot;
+    me.asked = d?.id ?? -1;
+    findOwn();
+    sound.swell();
+    toast(d?.name || custom.name || 'Custom bot', 'dropping in');
+    canvas.focus();
+  } catch (err) {
+    if (generation !== net.generation) return;
+    const reason = { Workshop: 'Workshop unavailable', NoDesign: 'Publish a custom bot first', Busy: 'Arena busy' };
+    toast('Spawn failed', reason[err.reason] ?? err.message, 3500);
+  }
 }
 
 function spawnMine() {
-  const d = myDesign();
-  const sheet = !$('mcp').hidden;
-  if (!d) { if (!sheet) toast('No custom bot', 'deploy one from Custom Bot (MCP)'); return; }
-  if (sheet) closeModal();
-  dropIn(d);
+  if (!$('mcp').hidden) closeModal();
+  dropIn(myDesign());
 }
 
 const OTHER_CUSTOMS = 4;                    // other players' newest bots kept in the bar
@@ -2953,6 +2991,7 @@ function makeCard(d) {
     pill = document.createElement('span');
     pill.className = 'pill';
     el.appendChild(pill);
+    go.disabled = d !== myDesign();
   }
   return { el, d, pill, go };
 }
@@ -2964,7 +3003,10 @@ function syncCards() {
   const own = myDesign();
   const want = own ? [own] : [];
   want.push(...W.designs.slice(0, W.premades));
-  want.push(...W.designs.slice(W.premades).filter((d) => d !== own).slice(-OTHER_CUSTOMS).reverse());
+  const latest = live.buf.at(-1);
+  const others = (latest?.bots ?? []).filter((b) => b.design >= W.premades && b.design !== own?.id)
+    .sort((a, b) => b.serial - a.serial).slice(0, OTHER_CUSTOMS);
+  want.push(...others.map((b) => W.designs[b.design]));
   for (const [id, c] of cardEls) {
     if (W.designs[id] !== c.d || !want.includes(c.d)) { c.el.remove(); cardEls.delete(id); }
   }
@@ -2980,6 +3022,7 @@ function syncCards() {
     c.el.classList.toggle('mine', me.slot !== NOBODY && d.id === me.asked);
     if (c.pill) c.pill.textContent = mine ? 'YOURS · [R]' : 'CUSTOM';
     c.go.textContent = mine ? 'Drop in [R]' : 'Drop in';
+    c.go.disabled = isCustom(d) && !mine;
   }
 }
 
@@ -3033,25 +3076,28 @@ function highlight(src) {
   return out + esc(src.slice(at));
 }
 
-// A custom bot's files change when its owner deploys again, so they are
-// never taken from the HTTP cache.
-async function fetchText(url, fresh = false) {
-  const r = await fetch(url, fresh ? { cache: 'no-store' } : undefined);
+async function fetchText(url) {
+  const r = await fetch(url);
   if (!r.ok) throw new Error(String(r.status));
   return r.text();
 }
 
-// Premades are linked into the server; custom bots are served live.
-const srcUrl = (d) => (isCustom(d) ? `/custom/${encodeURIComponent(d.dir)}.hirsel` : `/src/${d.dir}.hirsel`);
-const bpUrl = (d) => (isCustom(d) ? `/custom/${encodeURIComponent(d.dir)}.json` : `/blueprint/${d.dir}.json`);
+function designFiles(d) {
+  if (isCustom(d)) {
+    const { name, chip, hue } = d;
+    const parts = d.parts.map((p) => ({
+      part: KIND_NAMES[p.kind], at: [p.gx, p.gy, p.gz], face: ['+x', '+y', '-x', '-y'][p.face],
+    }));
+    return Promise.resolve([null, JSON.stringify({ name, chip, hue, parts }, null, 2)]);
+  }
+  return Promise.all([codeOf(`/src/${d.dir}.hirsel`), codeOf(`/blueprint/${d.dir}.json`)]);
+}
 
-// The text at `url`, or null. A fetch that a redeploy overtakes is dropped
-// from `pending` and so never reaches the cache.
-function codeOf(d, url) {
+function codeOf(url) {
   if (ins.code.has(url)) return Promise.resolve(ins.code.get(url));
   let p = ins.pending.get(url);
   if (!p) {
-    p = fetchText(url, isCustom(d)).then((t) => t, () => null).then((t) => {
+    p = fetchText(url).then((t) => t, () => null).then((t) => {
       if (ins.pending.get(url) === p) { ins.pending.delete(url); ins.code.set(url, t); }
       return t;
     });
@@ -3060,24 +3106,16 @@ function codeOf(d, url) {
   return p;
 }
 
-function loadCode() {
+async function loadCode() {
   const d = W && W.designs[ins.design];
-  if (!d) return;
-  const su = srcUrl(d), bu = bpUrl(d);
-  // A custom bot's files are served live, so a miss is asked for again.
-  if (isCustom(d)) for (const u of [su, bu]) if (ins.code.get(u) === null) { ins.code.delete(u); ins.shown = null; }
-  if (ins.shown === d) return;
+  if (!d || ins.shown === d) return;
   ins.shown = d;
-  const none = isCustom(d) ? 'the server returned no brain for this bot' : `${esc(d.name)} ships no brain: it is a chassis with an idle ECU.`;
-  const show = () => {
-    if (ins.shown !== d) return;
-    const src = ins.code.get(su), bp = ins.code.get(bu);
-    $('ins-src').innerHTML = src === undefined ? 'loading…' : src === null ? `<span class="c">// ${none}</span>` : highlight(src);
-    $('ins-bp').innerHTML = bp === undefined ? 'loading…' : bp === null ? '<span class="c">// no blueprint served</span>' : highlight(bp);
-  };
-  show();
-  codeOf(d, su).then(show);
-  codeOf(d, bu).then(show);
+  $('ins-src').textContent = 'loading…';
+  $('ins-bp').textContent = 'loading…';
+  const [src, bp] = await designFiles(d);
+  if (ins.shown !== d) return;
+  $('ins-src').innerHTML = src === null ? '<span class="c">// no source served</span>' : highlight(src);
+  $('ins-bp').innerHTML = bp === null ? '<span class="c">// no blueprint served</span>' : highlight(bp);
 }
 
 function showDesign(d) {
@@ -3137,7 +3175,7 @@ function paintInspector() {
   if (e.faults === 0) { html = 'No ECU fault recorded.'; cls = 'fault ok'; }
   else {
     const name = FAULTS[e.fault] || `fault ${e.fault}`;
-    const site = e.site === 0 ? 'no site reported' : `site 0x${e.site.toString(16).padStart(8, '0')}`;
+    const site = e.site === 0n ? 'no site reported' : `site 0x${e.site.toString(16).padStart(8, '0')}`;
     const age = e.faultAge >= 65535 ? 'over 18 min ago' : `${(e.faultAge / 60).toFixed(1)} s ago`;
     html = `ECU FAULT: ${name}<small>${site} · ${age}</small>`;
     cls = e.stall > 0 ? 'fault live' : 'fault past';
@@ -3190,7 +3228,8 @@ function flashLabel(btn, text) {
 
 $('btn-copy').addEventListener('click', async () => {
   const d = W && W.designs[ins.design];
-  const text = d ? ins.code.get(ins.tab === 'bp' ? bpUrl(d) : srcUrl(d)) : null;
+  const files = d ? await designFiles(d) : [];
+  const text = files[ins.tab === 'bp' ? 1 : 0];
   flashLabel($('btn-copy'), !text ? 'Nothing to copy' : await copyText(text) ? 'Copied' : 'Copy failed');
 });
 
@@ -3222,7 +3261,7 @@ $('btn-fork').addEventListener('click', async () => {
   const d = W && W.designs[ins.design];
   const btn = $('btn-fork');
   if (!d) { flashLabel(btn, 'Select a bot first'); return; }
-  const [src, bp] = await Promise.all([codeOf(d, srcUrl(d)), codeOf(d, bpUrl(d))]);
+  const [src, bp] = await designFiles(d);
   if (!src && !bp) { flashLabel(btn, 'Nothing to fork'); return; }
   flashLabel(btn, await copyText(forkPrompt(d, src, bp)) ? 'Fork prompt copied' : 'Copy failed');
 });
@@ -3232,15 +3271,15 @@ $('btn-fork').addEventListener('click', async () => {
 const STARTER_PROMPT = 'Connect to the brownout MCP server, call `rules`, design a creative 100-pt custom combat robot in Hirsel with smart auto-self-righting & reflexes, verify it with `check` and `drill`, spar against `flipper`, and `deploy` it so I can drive it!';
 
 function paintMcp() {
-  const url = mcpUrl(), d = myDesign();
+  const url = mcpUrl(), name = custom.name;
   $('mcp-url').textContent = url;
   $('mcp-bearer').textContent = `Authorization: Bearer ${playerToken}`;
   $('mcp-cli').textContent = `claude mcp add --transport http brownout "${url}"`;
   $('mcp-json').textContent = JSON.stringify({ mcpServers: { brownout: { url } } }, null, 2);
   $('mcp-prompt').textContent = STARTER_PROMPT;
-  $('mcp-status').classList.toggle('ready', !!d);
-  $('mcp-status-text').textContent = d ? `DEPLOYED: "${d.name}" — press [R] to spawn!` : 'Waiting for your agent to call deploy.';
-  $('mcp-spawn').hidden = !d;
+  $('mcp-status').classList.toggle('ready', !!name);
+  $('mcp-status-text').textContent = name ? `DEPLOYED: "${name}" — press [R] to spawn!` : 'Waiting for your agent to call deploy.';
+  $('mcp-spawn').hidden = !name;
 }
 
 for (const b of document.querySelectorAll('[data-copy]')) {
@@ -3263,7 +3302,7 @@ $('mcp-regen').addEventListener('click', () => {
   btn.textContent = 'Regenerate token';
   playerToken = newToken();
   store.set(TOKEN_KEY, playerToken);
-  setCustom(-1, '');
+  custom.id = -1; custom.name = '';
   paintCustom();
   if (ws) ws.close();
 });
@@ -3271,6 +3310,7 @@ $('mcp-regen').addEventListener('click', () => {
 let abiLoaded = false;
 function openModal() {
   $('mcp').hidden = false;
+  refreshCustom();
   sound.scene('workshop');
   release();
   paintMcp();

@@ -13,6 +13,25 @@ pub type Pose: codec + send {
     qy: i16,
     qz: i16,
     score: u32,
+    ecu: Ecu,
+    custom: Option[Plan],
+}
+
+pub type Ecu: codec + send {
+    chip: u8,
+    steps: u64,
+    fault: u8,
+    site: u64,
+    faults: u32,
+    fault_age: u64,
+    kills: u32,
+    stall: u32,
+    speed: f64,
+    health: List[u8],
+    flags: u8,
+    hp: f64,
+    spin: f64,
+    act: f64,
 }
 
 pub type Fragment: codec + send {
@@ -29,7 +48,19 @@ pub type Snapshot: codec + send {
     revision: Bytes,
     moat: f64,
     bots: List[Pose],
-    debris: List[Fragment]
+    debris: List[Fragment],
+    telemetry: Telemetry,
+    latency: Latency,
+    events: List[arena.Event],
+}
+
+pub type Latency: codec + send { p50: u32, p99: u32, max: u32 }
+
+pub type Telemetry: codec + send {
+    phases: Inline[u8, 4],
+    parts: u64,
+    faults: u64,
+    hottest: u16,
 }
 
 // The subscription's typed value: which tick and design revision the rows
@@ -37,7 +68,8 @@ pub type Snapshot: codec + send {
 pub type Frame: codec + send {
     tick: u64,
     revision: Bytes,
-    moat: f64
+    moat: f64,
+    telemetry: Telemetry,
 }
 
 pub type SnapshotRow: codec + send = Bot(Pose) | Debris(Fragment)
@@ -74,6 +106,12 @@ pub type Layout: codec + send {
     designs: List[Plan]
 }
 
+fn plan(d: parts.Design, take dir: String) -> Plan {
+    let report = parts.check(d)
+    Plan(name: clone(d.name), dir: take dir, chip: d.chip, hue: d.hue, cost: report.cost,
+        mass: report.mass, steps: parts.chip_steps(d.chip), parts: clone(d.parts))
+}
+
 pub fn layout(tx: store.Tx, t: main.Tables, take _arg: ()) -> Result[runner.Answer[Layout],
     Capacity] {
     let mut hazards: List[Site] = list.new()
@@ -84,12 +122,8 @@ pub fn layout(tx: store.Tx, t: main.Tables, take _arg: ()) -> Result[runner.Answ
                 list.push(mut hazards, Site(kind: h.kind, x: h.x, y: h.y, r: h.r))
             }
         }
-        for i in 0u64 .. list.len(config.roster.designs) {
-            let d = view config.roster.designs[i]
-            let report = parts.check(d)
-            list.push(mut designs, Plan(name: clone(d.name), dir: roster.dir_name(i), chip: d.chip,
-                hue: d.hue, cost: report.cost, mass: report.mass, steps: parts.chip_steps(d.chip),
-                parts: clone(d.parts)))
+        for i in 0u64 .. roster.PREMADES {
+            list.push(mut designs, plan(config.roster.designs[i], roster.dir_name(i)))
         }
     }
     Ok(runner.Answer(value: Layout(arena_r: arena.ARENA_R, pad_r: arena.PAD_R, pad_h: arena.PAD_H,
@@ -113,7 +147,8 @@ pub fn snapshot_slots() -> runner.Slots[main.Tables] {
 }
 
 fn no_frame() -> Frame {
-    Frame(tick: 0u64, revision: list.new(), moat: 0.0)
+    Frame(tick: 0u64, revision: list.new(), moat: 0.0, telemetry: Telemetry(phases: [0u8, 0u8,
+        0u8, 0u8], parts: 0u64, faults: 0u64, hottest: arena.NOBODY))
 }
 
 pub fn snapshot_rows(tx: store.Tx, t: main.Tables, caller: runner.Caller, take _arg: ()) -> Result[
@@ -130,11 +165,61 @@ pub fn snapshot_rows(tx: store.Tx, t: main.Tables, caller: runner.Caller, take _
     Ok(runner.Answer(value: take frame, covers: take cover))
 }
 
-fn pose(slot: u64, b: arena.Bot) -> Pose {
+fn telemetry(w: arena.World) -> Telemetry {
+    Telemetry(phases: [arena.hazard_phase(w, 0u64), arena.hazard_phase(w, 1u64),
+        arena.hazard_phase(w, 2u64), arena.hazard_phase(w, 3u64)], parts: arena.part_count(w),
+        faults: w.faults, hottest: w.hottest)
+}
+
+pub fn ecu(w: arena.World, b: arena.Bot) -> Ecu {
+    let design = view w.designs[int.widen(b.design)]
+    let mut health: List[u8] = list.with_capacity(list.len(design.parts))
+    let mut have: f64 = 0.0
+    let mut full: f64 = 0.0
+    for k in 0u64 .. list.len(design.parts) {
+        let top = parts.hp(design.parts[k].kind)
+        let hp = if parts.alive(b.mask, k) { std.float.clamp(b.hp[k], 0.0, top) } else { 0.0 }
+        have += hp
+        full += top
+        list.push(mut health, result.unwrap(float.to_int(hp / top * 100.0)))
+    }
+    let flags = (if b.client != 0 { 1u8 } else { 0u8 }) |
+        (if b.auto { 2u8 } else { 0u8 }) |
+        (if b.stall > 0 { 4u8 } else { 0u8 }) |
+        (if b.on_pad || b.emp > 0 || b.zap > 0 { 8u8 } else { 0u8 }) |
+        (if b.on_pad { 16u8 } else { 0u8 }) | (if b.emp > 0 { 32u8 } else { 0u8 }) |
+        (if b.zap > 0 { 64u8 } else { 0u8 }) | (if b.turtle > 60u32 { 128u8 } else { 0u8 })
+    let mut spin: f64 = 0.0
+    let mut act: f64 = 0.0
+    let mut has_arm = false
+    for k in 0u64 .. b.ndev {
+        let dev = view b.devs[k]
+        if dev.kind == parts.DRUM { spin = dev.omega / 260.0 }
+        if dev.kind == parts.BAR { spin = dev.omega / 180.0 }
+        if dev.kind == parts.FLIPPER || dev.kind == parts.RAM || dev.kind == parts.AXE {
+            let stroke: f64 = float.from_int(dev.stroke)
+            act = if has_arm { std.float.max(act, stroke / 255.0) } else { stroke / 255.0 }
+            has_arm = true
+        }
+        if dev.kind == parts.EMP && !has_arm {
+            let cooldown: f64 = float.from_int(dev.cool)
+            act = 1.0 - cooldown / 600.0
+        }
+    }
+    Ecu(chip: b.chip, steps: b.steps, fault: b.fault, site: b.fault_site, faults: b.faults,
+        fault_age: if b.faults == 0 { 65535u64 } else { w.tick - b.fault_tick }, kills: b.kills,
+        stall: b.stall, speed: vec.dot(b.v, b.m.x), health: take health, flags,
+        hp: have / std.float.max(full, 1.0), spin: std.float.clamp(spin, 0.0, 1.0),
+        act: std.float.clamp(act, 0.0, 1.0))
+}
+
+fn pose(slot: u64, w: arena.World, b: arena.Bot) -> Pose {
+    let id: u64 = int.widen(b.design)
+    let custom = if id >= roster.COUNT { Some(plan(w.designs[id], "")) } else { None }
     Pose(slot: int.narrow(slot), serial: b.serial, pilot: b.client, design: b.design, mask: b.mask, x: arena.q16(
         b.p.x, 100.0), y: arena.q16(b.p.y, 100.0), z: arena.q16(b.p.z, 100.0), qw: arena.q16(b.q.w,
         32000.0), qx: arena.q16(b.q.x, 32000.0), qy: arena.q16(b.q.y, 32000.0), qz: arena.q16(b.q.z,
-        32000.0), score: b.score)
+        32000.0), score: b.score, ecu: ecu(w, b), custom: take custom)
 }
 
 fn fragment(slot: u64, d: arena.Debris) -> Fragment {
@@ -166,10 +251,11 @@ pub fn write_snapshot(mut tx: store.Tx, t: main.Tables, w: arena.World, revision
     for key in retired {
         let _ = store.delete(mut tx, t.snapshot, key)?
     }
-    store.put(mut tx, t.frame, 0u8, Frame(tick: w.tick, revision: clone(revision), moat: w.moat_r))?
+    store.put(mut tx, t.frame, 0u8, Frame(tick: w.tick, revision: clone(revision), moat: w.moat_r,
+        telemetry: telemetry(w)))?
     for i in 0u64 .. list.len(w.bots) {
         if w.bots[i].live {
-            store.put(mut tx, t.snapshot, int.narrow(i), Bot(pose(i, w.bots[i])))?
+            store.put(mut tx, t.snapshot, int.narrow(i), Bot(pose(i, w, w.bots[i])))?
         }
     }
     for i in 0u64 .. list.len(w.debris) {
@@ -199,6 +285,58 @@ pub fn published_snapshot(mut client: runner.client.Client, sub: runner.client.S
             Debris(take d) => list.push(mut debris, take d),
         }
     }
-    let runner.client.Seen(value: Frame(revision: take revision, moat: moat, ..), ..) = take seen
-    Ok(Snapshot(tick, revision: take revision, moat, bots: take bots, debris: take debris))
+    let runner.client.Seen(value: Frame(revision: take revision, moat: moat, telemetry: take data, ..), ..) = take seen
+    Ok(Snapshot(tick, revision: take revision, moat, bots: take bots, debris: take debris, telemetry: take data,
+        latency: Latency(p50: 0u32, p99: 0u32, max: 0u32), events: list.new()))
+}
+
+pub type SnapshotHead: codec + send {
+    revision: Bytes,
+    moat: f64,
+    debris: List[Fragment],
+    telemetry: Telemetry,
+    latency: Latency,
+    events: List[arena.Event],
+}
+
+pub type SnapshotPage: codec + send {
+    tick: u64,
+    offset: u16,
+    head: Option[SnapshotHead],
+    bots: List[Pose],
+    end: bool,
+}
+
+// Packetise by the codec's exact encoded length. A List prefix has fixed
+// width, so adding a pose adds just that pose's encoded length.
+pub fn send_snapshot(mut room: runner.room_client.Room[SnapshotPage], take snapshot: Snapshot)
+    -> Result[(), ()] waits {
+    let mut head = Some(SnapshotHead(revision: clone(snapshot.revision), moat: snapshot.moat,
+        debris: clone(snapshot.debris), telemetry: clone(snapshot.telemetry), latency: snapshot.latency,
+        events: clone(snapshot.events)))
+    let limit: u64 = int.widen(runner.MESSAGE_MAX)
+    let page_codec: std.codec.Codec[SnapshotPage] = std.codec.of()
+    let pose_codec: std.codec.Codec[Pose] = std.codec.of()
+    let mut offset = 0u64
+    loop {
+        let mut page = SnapshotPage(tick: snapshot.tick, offset: int.narrow(offset),
+            head: replace(mut head, None), bots: list.new(), end: false)
+        let mut size = std.codec.encoded_len(page_codec, page) ?=> |_| ()
+        if size > limit { return Error(()) }
+        while offset < list.len(snapshot.bots) {
+            let bot = view snapshot.bots[offset]
+            let added = std.codec.encoded_len(pose_codec, bot) ?=> |_| ()
+            if added > limit - size { break }
+            list.push(mut page.bots, clone(bot))
+            size += added
+            offset += 1u64
+        }
+        page.end = offset == list.len(snapshot.bots)
+        if !page.end && list.len(page.bots) == 0 {
+            if let None = view page.head { return Error(()) }
+        }
+        let end = page.end
+        runner.room_client.send(mut room, ToRoom(take page)) ?=> |_| ()
+        if end { return Ok(()) }
+    }
 }

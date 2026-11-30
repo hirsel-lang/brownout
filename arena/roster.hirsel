@@ -37,29 +37,20 @@ pub fn load(root: Dir) -> Result[Roster, String] waits {
         string.push(mut path, "/blueprint.json")
         let src = match std.file.read_string(root, path) {
             Ok(take s) => take s,
-            Error(_) => return Error(take path),
+            Error(e) => return Error(asset_problem(path, file_error(e))),
         }
         let d = match parts.parse(src) {
             Ok(take d) => take d,
-            Error(take why) => {
-                let mut e = string.from(dir_name(i))
-                string.push(mut e, ": ")
-                string.push(mut e, why)
-                return Error(take e)
-            }
+            Error(why) => return Error(asset_problem(path, why)),
         }
         let report = parts.check(d)
         if list.len(report.errors) > 0 {
-            let mut e = string.from(dir_name(i))
-            string.push(mut e, ": ")
-            string.push(mut e, report.errors[0])
-            return Error(take e)
+            return Error(asset_problem(path, report.errors[0]))
         }
         let Some(code) = brains.by_name(d.brain) else {
-            let mut e = string.from(dir_name(i))
-            string.push(mut e, ": unknown brain ")
-            string.push(mut e, d.brain)
-            return Error(take e)
+            let mut why = string.from("unknown brain ")
+            string.push(mut why, d.brain)
+            return Error(asset_problem(path, why))
         }
         list.push(mut brain_of, code)
         list.push(mut designs, take d)
@@ -71,4 +62,32 @@ pub fn load(root: Dir) -> Result[Roster, String] waits {
 pub fn arena(root: Dir, seed: u64) -> Result[arena.World, String] waits {
     let Roster(designs: take designs, brain_of: take brain_of) = load(root)?
     Ok(arena.new(take designs, take brain_of, seed))
+}
+
+fn asset_problem(path: String, why: String) -> String {
+    let mut problem = string.from(path)
+    string.push(mut problem, ": ")
+    string.push(mut problem, why)
+    take problem
+}
+
+pub fn file_error(e: std.file.Error) -> String {
+    match e {
+        Io(problem) => io_error(problem),
+        NotUtf8 => "invalid UTF-8",
+    }
+}
+
+pub fn io_error(e: IoError) -> String {
+    match e {
+        NotFound => "not found",
+        Denied => "permission denied",
+        Exists => "already exists",
+        Closed => "closed",
+        Other(code) => {
+            let mut why = string.from("OS error ")
+            string.push_u64(mut why, int.widen(code))
+            take why
+        },
+    }
 }

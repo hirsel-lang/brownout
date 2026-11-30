@@ -39,13 +39,21 @@ bin/arena-place
 
 The lobby serves the site at `/` and exposes its typed entries at `/hirsel`. From the local pair, run `hirsel call bin/lobby-place --url ws://127.0.0.1:8080/hirsel -- arenas/list_arenas` to read the public directory. A player binds with 32 random bytes and keeps that credential for subsequent sessions. Private arena creation takes a caller-chosen join code of 8 to 64 bytes and an optional passcode. Lookup admits the bound player. Creation returns the ID, seed, floor, hazard setting and port. Only the creator may change its bot floor, within the allocated budget. The lobby reserves up to eight persistent private arenas and 200 private floor bots in total. Closing a client leaves its arena and reservation in place.
 
-The supplied `arena.hcfg` selects public arena 1. Provision a separate ordinary arena instance for each additional slot (2 through 9), with its own `bots/` assets and Disk Store. Copy the ID, seed, floor and hazard setting returned by creation into its `arena.hcfg`, following the public example. Each instance listens on port 8096 plus its ID and checks the bound player and assignment against the lobby on loopback. Its tick owner advances the 60 Hz world and subscribes to the arena's render rows. The arena commits those rows with the checkpoint every third tick. The tick owner broadcasts the assembled snapshot, tagged with the tick and design revision, through the ephemeral watch-only player Room. A restart resumes the last committed tick, PCG stream, bot memory and queued inputs. The premade design revision binds the roster and the linked brain code.
+The supplied `arena.hcfg` selects public arena 1. Provision a separate working directory for each additional arena slot (2 through 9). From the checkout, copy the real configuration and asset files into that directory.
 
-The lobby serves static files and Runner wire sessions. The page admits the player through the lobby's `arenas/lookup`, then opens a session on the arena's own port, reads its `session/layout` query and watches the `session/admission` Room for snapshots. Its inputs go to `main/input`, which returns the pilot number its bot's pose carries. A published ECU replaces the brain of that player's live bot on its next due ECU tick. The arena keeps the selected chassis and its chip budgets. It checkpoints the ECU generation and memory with the physics state. A new generation starts with fresh ECU memory. The public MCP mount is pending.
+```sh
+mkdir -p instances/arena-2/data/arena
+cp arena.hcfg instances/arena-2/
+cp -RL bots instances/arena-2/
+```
+
+Set the ID, seed, floor and hazard setting in the new `arena.hcfg` to the values returned by creation. Start the arena executable with that directory as its working directory. Each instance listens on port 8096 plus its ID and checks the bound player and assignment against the lobby on loopback. Its tick owner advances the 60 Hz world and subscribes to the arena's render rows. The arena commits those rows with the checkpoint every third tick. The tick owner broadcasts the assembled snapshot, tagged with the tick and design revision, through the ephemeral watch-only player Room. A restart resumes the last committed tick, PCG stream, bot memory and queued inputs. The premade design revision binds the roster and the linked brain code.
+
+The lobby serves static files and Runner wire sessions. The page admits the player through the lobby's `arenas/lookup`, then opens a session on the arena's own port, reads its `session/layout` query and watches the `session/admission` Room for snapshots. Driving inputs go to `main/input`. Spawn requests go to `session/spawn`, which returns the pilot number carried in the bot's pose. The workshop selects the caller's published design when they request a custom spawn. The arena checkpoints that chassis, its ECU generation and its memory with the physics state. Respawn to drive a new publication. If the workshop cannot answer in time, it refuses the spawn and the arena keeps ticking. A custom ECU that misses its frame leaves its memory intact and idles for that step. The public MCP mount is pending.
 
 ## Browser check
 
-With the lobby, workshop and public arena running, drive the page's SDK clients in headless Chrome or Firefox. `--private` also joins a private arena created through `arenas/create` and running on its own port.
+With the lobby, workshop and public arena running, drive the game page and its SDK clients in headless Chrome or Firefox. The probe uses `hirsel call` to publish a design for its test player first. Set `HIRSEL` and `BROWNOUT_WORKSHOP` if the CLI or workshop executable live outside their usual paths. `--private` also joins a private arena created through `arenas/create` and running on its own port.
 
 ```sh
 python3 -I tools/verify_browser.py --private CODE:PASSCODE
@@ -60,8 +68,6 @@ hirsel test workshop --exact local/workshop@1/law/two_players \
   --dir workshop/closure --dir bots \
   --grant Compiler --grant Loader=bots --grant Clock --set tests.root_limit=268435456
 ```
-
-Hirsel `51ec1367` accepts a host-issued Loader. Its standalone native entry still omits the Loader table and exits 103 before this law can run.
 
 ## Robot tools
 
@@ -81,6 +87,10 @@ scratch=$(mktemp -d ./brownout-test.XXXXXX)
 hirsel test arena --exact local/arena@1/scenario/seeded_store_restart \
   --dir bots --dir "$scratch" --grant Clock --grant Tasks --set tests.root_limit=268435456
 hirsel test arena --exact local/arena@1/scenario/seeded_snapshot_subscription \
+  --dir bots --dir "$scratch" --grant Clock --grant Tasks \
+  --grant 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 0-65535' \
+  --set tests.root_limit=268435456
+hirsel test arena --exact local/arena@1/scenario/workshop_down_spawn \
   --dir bots --dir "$scratch" --grant Clock --grant Tasks \
   --grant 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 0-65535' \
   --set tests.root_limit=268435456

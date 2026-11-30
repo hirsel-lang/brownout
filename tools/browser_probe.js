@@ -5,6 +5,7 @@ const arenaSdk = await sdk('/sdk/arena/entries.js');
 const LobbyRuntime = { ...(await sdk('/sdk/lobby/client/live.js')), ...(await sdk('/sdk/lobby/client/memory.js')) };
 const ArenaRuntime = { ...(await sdk('/sdk/arena/client/live.js')), ...(await sdk('/sdk/arena/client/memory.js')) };
 const { signals } = await sdk('/sdk/arena/client/signals.js');
+const { snapshotPages } = await sdk('/app.js');
 
 function fail(message, detail) {
   throw new Error(detail === undefined ? message : `${message}\n${typeof detail === 'string' ? detail : JSON.stringify(detail, (_, v) => (typeof v === 'bigint' ? `${v}n` : v), 2)}`);
@@ -78,7 +79,7 @@ async function checkMusic(log) {
 // ---------------------------------------------------------------- arenas
 
 // One player identity for the whole probe, as the page keeps one in localStorage.
-const credential = crypto.getRandomValues(new Uint8Array(32));
+const credential = Uint8Array.from(localStorage.getItem("brownout_token").match(/../g), (h) => parseInt(h, 16));
 
 async function open(runtime, entries, url, sessions) {
   const client = await runtime.Client.open({
@@ -117,7 +118,7 @@ async function watchArena({ log, lobby, sessions, label, join, drive }) {
   ok((layout.hazards.length > 0) === seat.arena.hazards, `${label}: hazard pits disagree with the lobby`, layout.hazards);
   const snaps = [];
   arena.api.room.session.admission(undefined, {
-    onMessage: (_from, m) => snaps.push({ at: performance.now(), m }),
+    onMessage: snapshotPages((m) => snaps.push({ at: performance.now(), m })),
   });
   const result = await drive({ arena, snaps, seat });
   return { seat, layout, snaps, ...result };
@@ -128,7 +129,9 @@ async function checkPublic({ log, lobby, sessions }) {
     log, lobby, sessions, label: 'public', join: { code: '', passcode: '' },
     drive: async ({ arena, snaps, seat }) => {
       const input = async (action) => settled(await arena.api.call.main.input({ arena_id: seat.arena.id, action }), `input ${action.tag}`);
-      const pilot = await input({ tag: 'Spawn', value: 1 });
+      const pilot = settled(await arena.api.call.session.spawn({
+        arena_id: seat.arena.id, premade: { tag: 'Some', value: 1 },
+      }), 'public: spawn premade');
       let start = null;
       const t0 = performance.now();
       while (performance.now() - t0 < 3000) {
@@ -155,6 +158,33 @@ async function checkPublic({ log, lobby, sessions }) {
   log(`public: pilot ${pilot} drives slot ${mine.slot}, moved ${moved.toFixed(1)} m`);
   ok(hz >= 15 && hz <= 25, `public: snapshot rate ${hz}`);
   ok(moved >= 3, 'public: steering did not move the bot');
+
+  const page = await waitFor(() => window.brownout?.live.buf.length && window.brownout,
+    'game page did not receive live snapshots');
+  const lat = () => document.querySelector('#p-lat').textContent.split(' / ').map(Number);
+  const hud = await waitFor(() => {
+    const counts = lat();
+    const faults = document.querySelector('#p-faults').textContent;
+    return counts.length === 3 && counts[0] > 0 && counts[0] <= counts[1] &&
+      counts[1] <= counts[2] && /^\d[\d,]*$/.test(faults) && { counts, faults };
+  }, 'HUD did not show measured latency and an ECU fault count');
+  log(`HUD: p50/p99/max ${hud.counts.join('/')} µs, ${hud.faults} faults`);
+
+  window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyR' }));
+  const custom = await waitFor(() => {
+    const slot = page.me.slot;
+    if (slot === 0xffff) return null;
+    const snapshot = page.live.buf.at(-1);
+    const bot = snapshot?.bots.find((b) => b.slot === slot);
+    return bot && page.W.designs[bot.design]?.name === 'Browser Probe' && bot;
+  }, 'published custom design did not spawn through the game page');
+  await waitFor(() => page.live.buf.some((s) => s.events.some((e) => e.kind === 8 &&
+    e.a === custom.slot)), 'the game page received no custom spawn event');
+  document.querySelector('#drawer-toggle').click();
+  await waitFor(() => document.querySelector('#ins-title').textContent === 'Browser Probe' &&
+    /^\d[\d,]* \/ \d[\d,]* steps$/.test(document.querySelector('#ins-steps').textContent),
+  'inspector did not show the custom bot ECU');
+  log(`public: custom chassis "${page.W.designs[custom.design].name}" at slot ${custom.slot}, with spawn event and live ECU inspector`);
 }
 
 async function checkPrivate({ log, lobby, sessions, code, passcode }) {
@@ -175,6 +205,16 @@ async function checkPrivate({ log, lobby, sessions, code, passcode }) {
   ok(n >= 20, `private: only ${n} snapshots`);
   const last = seen.snaps.at(-1).m;
   log(`private: ${n} snapshots, ticks ${seen.snaps[0].m.tick}..${last.tick}, ${last.bots.length} bots (floor ${seen.seat.arena.floor})`);
+}
+
+async function waitFor(check, message) {
+  const deadline = performance.now() + 10000;
+  do {
+    const value = check();
+    if (value) return value;
+    await sleep(50);
+  } while (performance.now() < deadline);
+  fail(message);
 }
 
 export async function runProbe(privateArena) {

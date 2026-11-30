@@ -47,11 +47,15 @@ fn seed_pad(mut db: store.Db, t: main.Tables, w: arena.World) waits {
     committed(mut db, take written)
 }
 
-fn submit(mut db: store.Db, t: main.Tables, id: u64, action: main.Action) waits {
-    let args: (main.Tables, u64, main.Action) = (clone(t), id, action)
+fn submit(mut db: store.Db, t: main.Tables, id: u64, command: main.Command) waits {
+    let args: (main.Tables, u64, main.Command) = (clone(t), id, clone(command))
     let done = store.run(mut db, None, args, fn(mut tx: store.Tx, env: (main.Tables, u64,
-        main.Action)) -> Result[u32, main.Error] {
-        main.input(mut tx, env.0, pilot(), main.Input(arena_id: env.1, action: env.2))
+        main.Command)) -> Result[u32, main.Error] {
+        match env.2 {
+            Spawn(selection) => main.spawn_input(mut tx, env.0, clock_owner(), main.SpawnInput(
+                player: pilot(), arena_id: env.1, selection: clone(selection))),
+            Drive(action) => main.input(mut tx, env.0, pilot(), main.Input(arena_id: env.1, action)),
+        }
     })
     let _ = committed(mut db, take done)
 }
@@ -59,18 +63,13 @@ fn submit(mut db: store.Db, t: main.Tables, id: u64, action: main.Action) waits 
 fn advance_store(mut db: store.Db, t: main.Tables, tick: u64) waits {
     let args: (main.Tables, u64) = (clone(t), tick)
     let done = store.run(mut db, None, args, fn(mut tx: store.Tx, env: (main.Tables, u64)) ->
-        Result[u64, main.Error] {
+        Result[main.Advanced, main.Error] {
         let prepared = main.prepare(mut tx, env.0, clock_owner(), main.Prepare(tick: env.1,
             slot: 0u64, inputs: None))?
-        let mut ecus: List[main.EcuResult] = list.new()
-        for ecu in prepared.ecus {
-            list.push(mut ecus, main.EcuResult(slot: ecu.slot, result: None))
-        }
-        main.stage(mut tx, env.0, clock_owner(), main.Stage(tick: prepared.tick, ecus: take ecus))?
         main.advance(mut tx, env.0, clock_owner(), main.Advance(tick: prepared.tick,
             inputs: prepared.inputs))
     })
-    if committed(mut db, take done) != tick {
+    if committed(mut db, take done).tick != tick {
         fail("store advanced to a different tick")
     }
 }
@@ -155,17 +154,17 @@ fn seeded_store_restart(bots: Dir, scratch: Dir, clock: Clock, tasks: Tasks) -> 
             ta = result.unwrap(store.bind_declaration(mut a, Open, main.schema))
         }
         let axis: i8 = int.narrow(std.sim.world.choose(mut sim, 127u64))
-        let action: main.Action = if tick == 1 {
-            Spawn(5u16)
+        let command: main.Command = if tick == 1 {
+            Spawn(Premade(5u16))
         } else if tick == RESTART + 1 {
-            Spawn(2u16)
+            Spawn(Premade(2u16))
         } else {
-            Steer(100i8, axis, false, true)
+            Drive(Steer(100i8, axis, false, true))
         }
-        submit(mut a, ta, 1u64, action)
-        submit(mut b, tb, 2u64, action)
+        submit(mut a, ta, 1u64, command)
+        submit(mut b, tb, 2u64, command)
         let mut items: List[main.Ordered] = list.new()
-        list.push(mut items, main.Ordered(pilot: 1u32, action))
+        list.push(mut items, main.Ordered(pilot: 1u32, command: take command))
         main.step(mut oracle, items)
         advance_store(mut b, tb, tick)
         compare(b, tb, oracle, "second arena")

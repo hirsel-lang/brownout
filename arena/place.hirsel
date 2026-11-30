@@ -2,25 +2,41 @@ pub fn main(data: Dir, assets: Dir, net: Net, clock: Clock, random: Random, task
     args: Args, process: Process, errors: Stderr) -> Result[(), Exit] waits {
     runner.main(args, process, errors, tasks, clock, code.describe(register), code.describe(schema),
         scoped fn(take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {
-        let raw = std.file.read_bounded(assets, "arena.hcfg", 4096u64) ?=> |_| Usage(Exit(
-            status: 2u8))
-        let witness: std.data.Witness[directory.arenas.Setup] = std.data.witness("arena")
-        let setup = std.data.decode(witness, raw, std.data.Limits(input_bytes: 4096, depth: 8,
-            nodes: 32, collection: 16, decoded_bytes: 4096, comparison_bytes: 4096,
-            diagnostics: 4)) ?=> |_| Usage(Exit(status: 2u8))
-        if setup.id < 1 || setup.id > 9 || setup.floor > arena.MAX_FLOOR {
-            return Error(Usage(Exit(status: 2u8)))
+        let raw = match std.file.read_bounded(assets, "arena.hcfg", 4096u64) {
+            Ok(take bytes_in) => take bytes_in,
+            Error(e) => return Error(asset_error(errors, "arena.hcfg", read_error(e))),
         }
-        let bots = std.dir.narrow(assets, "bots") ?=> |_| Usage(Exit(status: 2u8))
-        let designs = roster.load(bots) ?=> |_| Usage(Exit(status: 2u8))
+        let witness: std.data.Witness[directory.arenas.Setup] = std.data.witness("arena")
+        let setup = match std.data.decode(witness, raw, std.data.Limits(input_bytes: 4096,
+            depth: 8, nodes: 32, collection: 16, decoded_bytes: 4096, comparison_bytes: 4096,
+            diagnostics: 4)) {
+            Ok(take value) => take value,
+            Error(e) => {
+                let why = match e.reason {
+                    Invalid(msg) => string.from(msg),
+                    Limit(msg) => string.from(msg),
+                }
+                return Error(asset_error(errors, "arena.hcfg", why))
+            },
+        }
+        if setup.id < 1 || setup.id > 9 || setup.floor > arena.MAX_FLOOR {
+            return Error(asset_error(errors, "arena.hcfg", "arena id or bot floor out of range"))
+        }
+        let bots = match std.dir.narrow(assets, "bots") {
+            Ok(d) => d,
+            Error(e) => return Error(asset_error(errors, "bots", roster.io_error(e))),
+        }
+        let designs = match roster.load(bots) {
+            Ok(take r) => take r,
+            Error(why) => return Error(asset_error(errors, "bots", why)),
+        }
         let mut key: Bytes = list.new()
         list.fill(mut key, 32u64, 0u8)
         host.random(random, mut key)
-        let access = session.Access(setup: clone(setup), owner_key: clone(key), clock, random, net)
-        let grants: runner.Grants[session.Access, Tables, session.Access] = runner.Grants(
-            attempt: None, call: None, claim: None, bind: Some(runner.Mint(seed: take access,
-            mint: session.mint, mint_bytes: 65536u64, mint_steps: runner.DEFAULT_STEPS)))
+        let access = session.Access(setup: clone(setup), owner_key: clone(key), clock, random, net, workshop_at: workshop.address())
+        let grants = session.grants(access, 65536u64)
         let mut wire = runner.wire_defaults(1048576u64)
+        wire.n_granted = 4194304u64
         wire.n_pool = 67108864u64
         wire.n_relay = option.unwrap(runner.room_relay_bytes(wire.room_policy, 18u64, 1u64, 1u32,
             0u64))
@@ -34,7 +50,7 @@ pub fn main(data: Dir, assets: Dir, net: Net, clock: Clock, random: Random, task
             grants: Some(take grants), triggers: None, idle: None)
         let status = result.unwrap(runner.status_root())
         let work = session.Driver(status: latest.handle(status), access: session.Access(
-            setup: clone(setup), owner_key: take key, clock, random, net), tasks,
+            setup: clone(setup), owner_key: take key, clock, random, net, workshop_at: workshop.address()), tasks,
             config: checkpoint.Config(id: setup.id, seed: setup.seed, revision: checkpoint.revision(
             designs), floor: setup.floor, hazards: setup.hazards, roster: take designs))
         let (halt, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
@@ -67,4 +83,21 @@ fn drive_until_stopped(take work: (session.Driver, Sender[()])) -> bool waits {
     let result = session.drive(take job)
     let _ = channel.try_send(halt, ())
     result
+}
+
+fn asset_error(errors: Stderr, path: String, why: String) -> runner.MainError waits {
+    let mut text = string.from("arena: ")
+    string.push(mut text, path)
+    string.push(mut text, ": ")
+    string.push(mut text, why)
+    string.push(mut text, "\n")
+    let _ = stderr.write(errors, text)
+    Usage(Exit(status: 2u8))
+}
+
+fn read_error(e: std.file.BoundedReadError) -> String {
+    match e {
+        ReadError(problem) => roster.file_error(problem),
+        TooLarge(_) => "file exceeds 4096 bytes",
+    }
 }

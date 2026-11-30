@@ -105,3 +105,12 @@ pub fn read_source(mut tx: store.Tx, t: Tables, caller: runner.Caller, take page
     }
     Ok(Some(Source(bytes_in: take chunk, end: stop == list.len(bytes_in))))
 }
+
+pub fn spawn_design(mut tx: store.Tx, t: Tables, caller: runner.Caller, take owner: Bytes)
+    -> Result[Option[game.workshop.Fit], Error] {
+    if caller.issuer != WRITER { return Error(Forbidden) }
+    let Some(record) = store.fetch(tx, t.deployed, owner) ?=> |_| Store else { return Ok(None) }
+    let mut design = game.parts.parse(record.design.blueprint) ?=> |_| Store
+    design.brain = ""
+    Ok(Some(game.workshop.Fit(generation: record.generation, design: take design)))
+}
